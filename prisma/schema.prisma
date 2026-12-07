@@ -15,6 +15,19 @@ enum UserRole {
   CUSTOMER
 }
 
+enum UserStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  DISABLED
+}
+
+enum AuthAuditEvent {
+  LOGIN_SUCCESS
+  LOGIN_FAILED
+  LOGIN_LOCKED
+}
+
 enum CustomerType {
   INDIVIDUAL
   BUSINESS
@@ -139,6 +152,8 @@ model User {
   specialties     String[] @default([])
   isActive        Boolean  @default(true)
   isEmailVerified Boolean  @default(false)
+  /// Account lifecycle used by sign-in. Kept in sync with isActive.
+  status          UserStatus @default(APPROVED)
   twoFactorEnabled Boolean @default(false)
   twoFactorSecret  String?
   createdAt       DateTime @default(now())
@@ -186,6 +201,8 @@ model RefreshToken {
   tokenHash String
   expiresAt DateTime
   revokedAt DateTime?
+  /// Hard end of the session (set by /auth/sign-in). Rotation never extends past it. Null = legacy sliding expiry.
+  absoluteExpiresAt DateTime?
   createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -676,4 +693,36 @@ model StaffRole {
   
   @@index([tenantId])
   @@index([shopId])
+}
+
+/// Failed sign-in counter per (email, IP). 5 failures in 15 min -> locked for 15 min.
+model LoginAttempt {
+  id          String    @id @default(cuid())
+  emailHash   String    @map("email_hash")
+  ip          String
+  failedCount Int       @default(0) @map("failed_count")
+  windowStart DateTime  @default(now()) @map("window_start")
+  lockedUntil DateTime? @map("locked_until")
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([emailHash, ip])
+  @@map("login_attempts")
+}
+
+/// Sign-in audit trail. Never stores passwords; email is stored only as an HMAC.
+model AuthAuditLog {
+  id        String         @id @default(cuid())
+  event     AuthAuditEvent
+  userId    String?        @map("user_id")
+  tenantId  String?        @map("tenant_id")
+  emailHash String         @map("email_hash")
+  ip        String?
+  userAgent String?        @map("user_agent")
+  reason    String?
+  createdAt DateTime       @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@index([emailHash])
+  @@index([createdAt])
+  @@map("auth_audit_logs")
 }

@@ -245,6 +245,7 @@ export const createStaffMember = async (data: any) => {
       password: hashedPassword,
       role: "TECHNICIAN", // default assigned role
       isActive: false, // Must be approved by manager/admin
+      status: "PENDING",
       isEmailVerified: true
     }
   });

@@ -16,19 +16,25 @@ export type RefreshTokenClaims = {
   jti: string;
 };
 
-export function signAccessToken(claims: AccessTokenClaims): string {
+export function signAccessToken(
+  claims: AccessTokenClaims,
+  expiresIn: SignOptions["expiresIn"] = env.ACCESS_TOKEN_EXPIRY as SignOptions["expiresIn"],
+): string {
   const options: SignOptions = {
     issuer: env.JWT_ISSUER,
-    expiresIn: env.ACCESS_TOKEN_EXPIRY as SignOptions["expiresIn"],
+    expiresIn,
   };
 
   return jwt.sign(claims, env.ACCESS_TOKEN_SECRET, options);
 }
 
-export function signRefreshToken(claims: RefreshTokenClaims): string {
+export function signRefreshToken(
+  claims: RefreshTokenClaims,
+  expiresIn: SignOptions["expiresIn"] = env.REFRESH_TOKEN_EXPIRY as SignOptions["expiresIn"],
+): string {
   const options: SignOptions = {
     issuer: env.JWT_ISSUER,
-    expiresIn: env.REFRESH_TOKEN_EXPIRY as SignOptions["expiresIn"],
+    expiresIn,
   };
 
   return jwt.sign(claims, env.REFRESH_TOKEN_SECRET, options);

@@ -247,3 +247,47 @@ export const sendAdminNewRequestEmail = async (
   });
   throw lastError;
 };
+
+/** BE-08: tells the applicant their registration request was approved or rejected. */
+export const sendRegistrationResultEmail = async (
+  user: { id: string; email: string; name: string },
+  result: { approved: true; role: string; branchName: string } | { approved: false; reason: string; branchName: string },
+) => {
+  const escapeHtml = (v: string) =>
+    v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+  const type = result.approved ? "REQUEST_APPROVED" : "REQUEST_REJECTED";
+  const subject = result.approved
+    ? `You're approved for ${result.branchName}`
+    : `Your registration request for ${result.branchName}`;
+  const bodyHtml = result.approved
+    ? `<p>Your request was approved. You can now sign in to <strong>${escapeHtml(result.branchName)}</strong>
+       as <strong>${escapeHtml(result.role)}</strong>.</p>
+       <p><a href="${process.env.FRONTEND_URL ?? ""}/sign-in">Sign in</a></p>`
+    : `<p>Your request to join <strong>${escapeHtml(result.branchName)}</strong> was not approved.</p>
+       <p>Reason: “${escapeHtml(result.reason)}”</p>
+       <p>You can sign in to update and resubmit your request.</p>`;
+
+  let attempts = 0;
+  let lastError: any = null;
+  while (attempts < MAX_RETRIES) {
+    attempts++;
+    try {
+      await transporter.sendMail({
+        from: process.env.SMTP_FROM,
+        to: user.email,
+        subject,
+        html: `<div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+                 <p>Hi ${escapeHtml(user.name)},</p>${bodyHtml}</div>`,
+      });
+      await prisma.emailLog.create({ data: { userId: user.id, email: user.email, type, status: "SENT", attempts } });
+      return;
+    } catch (error: any) {
+      lastError = error;
+      if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
+    }
+  }
+  await prisma.emailLog.create({
+    data: { userId: user.id, email: user.email, type, status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
+  });
+  throw lastError;
+};

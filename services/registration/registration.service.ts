@@ -138,6 +138,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
           password: hashedPassword,
           fullName: data.owner.name,
           role: "ADMIN",
+          isSuperAdmin: true, // shop owner
           isActive: true,
           isEmailVerified: true
         },
@@ -149,6 +150,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
           email: data.owner.email.toLowerCase(),
           password: hashedPassword,
           role: "ADMIN",
+          isSuperAdmin: true, // shop owner
           isEmailVerified: true,
           isActive: true
         }

@@ -25,6 +25,7 @@ function roleToLabel(role: UserRole): string {
     MANAGER: "Manager",
     TECHNICIAN: "Technician",
     CUSTOMER: "Customer",
+    FRONT_DESK: "Front Desk",
   };
   return labels[role];
 }
@@ -251,7 +252,10 @@ export const updateStaffMember = async (
   if (data.email !== undefined) updateData.email = data.email;
   if (data.phone !== undefined) updateData.phone = data.phone === null ? null : data.phone.trim() || null;
   if (data.role !== undefined) updateData.role = data.role;
-  if (data.isActive !== undefined) updateData.isActive = data.isActive;
+  if (data.isActive !== undefined) {
+    updateData.isActive = data.isActive;
+    updateData.status = data.isActive ? "APPROVED" : "DISABLED";
+  }
   if (passwordHash !== undefined) updateData.password = passwordHash;
 
   try {
@@ -292,7 +296,7 @@ export const deactivateStaffMember = async (
   try {
     await prisma.user.update({
       where: { id: targetId },
-      data: { isActive: false },
+      data: { isActive: false, status: "DISABLED" },
     });
   } catch (error: any) {
     if (error.code === "P2025") {

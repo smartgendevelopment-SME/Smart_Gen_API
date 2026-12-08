@@ -5,6 +5,7 @@ import { signAccessToken, signRefreshToken, verifyRefreshToken } from "@/utils/j
 import bcrypt from "bcrypt";
 
 import { sendPasswordResetEmail } from "@/services/email/email.service";
+import { getUserBranches } from "@/services/auth/branches.service";
 import { v4 as uuidv4 } from "uuid";
 
 const BCRYPT_ROUNDS = 12;
@@ -44,20 +45,33 @@ async function verifyPassword(password: string, hash: string): Promise<boolean> 
   return bcrypt.compare(password, hash);
 }
 
-async function createTokensForUser(user: TokenUser) {
-  const accessToken = signAccessToken({
-    sub: user.id,
-    email: user.email,
-    role: user.role as any,
-    tenantId: user.tenantId,
-    shopId: user.shopId,
-  });
+export const SIGN_IN_ACCESS_TTL_SECONDS = 60 * 60; // 1 h
+
+type SessionOptions = {
+  /** Hard end of the session. When set, the refresh token expires exactly then and rotation never extends it. */
+  absoluteExpiresAt?: Date;
+  accessExpiresInSeconds?: number;
+  extraAccessClaims?: { app_role?: string; branch_ids?: string[] };
+};
+
+export async function createTokensForUser(user: TokenUser, opts: SessionOptions = {}) {
+  const accessToken = signAccessToken(
+    {
+      sub: user.id,
+      email: user.email,
+      role: user.role as any,
+      tenantId: user.tenantId,
+      shopId: user.shopId,
+      ...opts.extraAccessClaims,
+    } as any,
+    opts.accessExpiresInSeconds,
+  );
+
+  const expiresAt = opts.absoluteExpiresAt ?? new Date(Date.now() + parseExpiry(env.REFRESH_TOKEN_EXPIRY));
+  const refreshTtlSeconds = Math.max(1, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
 
   const jti = randomToken(16);
-  const refreshToken = signRefreshToken({
-    sub: user.id,
-    jti,
-  });
+  const refreshToken = signRefreshToken({ sub: user.id, jti }, opts.absoluteExpiresAt ? refreshTtlSeconds : undefined);
 
   const tokenHash = sha256Base64Url(refreshToken);
 
@@ -68,11 +82,12 @@ async function createTokensForUser(user: TokenUser) {
       tokenHash,
       tenantId: user.tenantId,
       shopId: user.shopId,
-      expiresAt: new Date(Date.now() + parseExpiry(env.REFRESH_TOKEN_EXPIRY)),
+      expiresAt,
+      absoluteExpiresAt: opts.absoluteExpiresAt ?? null,
     },
   });
 
-  return { accessToken, refreshToken };
+  return { accessToken, refreshToken, refreshExpiresAt: expiresAt };
 }
 
 export async function loginUser(email: string, password: string) {
@@ -183,13 +198,29 @@ export async function refreshSession(refreshToken: string) {
   }
 
   const user = stored.user;
-  const tokens = await createTokensForUser({
-    id: user.id,
-    email: user.email ?? "",
-    role: user.role,
-    tenantId: user.tenantId,
-    shopId: user.shopId,
-  });
+  // Blocked/disabled users must not keep a session alive through refresh.
+  if (!user.isActive || user.status !== "APPROVED") {
+    throw { status: 401, message: "Refresh token is no longer valid" };
+  }
+  const tokens = await createTokensForUser(
+    {
+      id: user.id,
+      email: user.email ?? "",
+      role: user.role,
+      tenantId: user.tenantId,
+      shopId: user.shopId,
+    },
+    stored.absoluteExpiresAt
+      ? {
+          absoluteExpiresAt: stored.absoluteExpiresAt,
+          accessExpiresInSeconds: SIGN_IN_ACCESS_TTL_SECONDS,
+          extraAccessClaims: {
+            app_role: user.role,
+            branch_ids: (await getUserBranches(user)).map((b) => b.id),
+          },
+        }
+      : {},
+  );
 
   await prisma.refreshToken.update({
     where: { id: stored.id },

@@ -138,6 +138,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
           password: hashedPassword,
           fullName: data.owner.name,
           role: "ADMIN",
+          isSuperAdmin: true, // shop owner
           isActive: true,
           isEmailVerified: true
         },
@@ -149,6 +150,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
           email: data.owner.email.toLowerCase(),
           password: hashedPassword,
           role: "ADMIN",
+          isSuperAdmin: true, // shop owner
           isEmailVerified: true,
           isActive: true
         }
@@ -245,6 +247,7 @@ export const createStaffMember = async (data: any) => {
       password: hashedPassword,
       role: "TECHNICIAN", // default assigned role
       isActive: false, // Must be approved by manager/admin
+      status: "PENDING",
       isEmailVerified: true
     }
   });

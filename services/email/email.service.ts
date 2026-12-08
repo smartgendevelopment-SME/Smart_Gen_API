@@ -206,3 +206,44 @@ export const sendUserPaymentLinkEmail = async (request: any) => {
     `,
   });
 };
+/** BE-07: tells a branch admin that a new staff registration request is waiting for review. */
+export const sendAdminNewRequestEmail = async (
+  admin: { id: string; email: string; name: string },
+  details: { requesterName: string; requesterEmail: string; role: string; branchName: string; note: string | null },
+) => {
+  const escapeHtml = (v: string) =>
+    v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+  const reviewUrl = `${process.env.FRONTEND_URL ?? ""}/staff/requests`;
+
+  let attempts = 0;
+  let lastError: any = null;
+  while (attempts < MAX_RETRIES) {
+    attempts++;
+    try {
+      await transporter.sendMail({
+        from: process.env.SMTP_FROM,
+        to: admin.email,
+        subject: `New registration request: ${details.requesterName} (${details.role})`,
+        html: `
+          <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h2 style="color: #4F46E5;">New registration request</h2>
+            <p>Hi ${escapeHtml(admin.name)},</p>
+            <p><strong>${escapeHtml(details.requesterName)}</strong> (${escapeHtml(details.requesterEmail)})
+               asked to join <strong>${escapeHtml(details.branchName)}</strong> as <strong>${escapeHtml(details.role)}</strong>.</p>
+            ${details.note ? `<p>Note: “${escapeHtml(details.note)}”</p>` : ""}
+            <p><a href="${reviewUrl}">Review the request</a></p>
+          </div>
+        `,
+      });
+      await prisma.emailLog.create({ data: { userId: admin.id, email: admin.email, type: "ADMIN_NEW_REQUEST", status: "SENT", attempts } });
+      return;
+    } catch (error: any) {
+      lastError = error;
+      if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
+    }
+  }
+  await prisma.emailLog.create({
+    data: { userId: admin.id, email: admin.email, type: "ADMIN_NEW_REQUEST", status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
+  });
+  throw lastError;
+};

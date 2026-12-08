@@ -13,6 +13,29 @@ enum UserRole {
   MANAGER
   TECHNICIAN
   CUSTOMER
+  FRONT_DESK
+}
+
+enum UserStatus {
+  /// Signed up, has not submitted a registration request yet
+  REGISTERED
+  PENDING
+  APPROVED
+  REJECTED
+  DISABLED
+}
+
+enum AuthAuditEvent {
+  LOGIN_SUCCESS
+  LOGIN_FAILED
+  LOGIN_LOCKED
+  REGISTRATION_SUBMITTED
+}
+
+enum StaffRegistrationStatus {
+  PENDING
+  APPROVED
+  REJECTED
 }
 
 enum CustomerType {
@@ -139,6 +162,8 @@ model User {
   specialties     String[] @default([])
   isActive        Boolean  @default(true)
   isEmailVerified Boolean  @default(false)
+  /// Account lifecycle used by sign-in. Kept in sync with isActive.
+  status          UserStatus @default(APPROVED)
   twoFactorEnabled Boolean @default(false)
   twoFactorSecret  String?
   createdAt       DateTime @default(now())
@@ -186,6 +211,8 @@ model RefreshToken {
   tokenHash String
   expiresAt DateTime
   revokedAt DateTime?
+  /// Hard end of the session (set by /auth/sign-in). Rotation never extends past it. Null = legacy sliding expiry.
+  absoluteExpiresAt DateTime?
   createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -676,4 +703,97 @@ model StaffRole {
   
   @@index([tenantId])
   @@index([shopId])
+}
+
+/// Failed sign-in counter per (email, IP). 5 failures in 15 min -> locked for 15 min.
+model LoginAttempt {
+  id          String    @id @default(cuid())
+  emailHash   String    @map("email_hash")
+  ip          String
+  failedCount Int       @default(0) @map("failed_count")
+  windowStart DateTime  @default(now()) @map("window_start")
+  lockedUntil DateTime? @map("locked_until")
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([emailHash, ip])
+  @@map("login_attempts")
+}
+
+/// Sign-in audit trail. Never stores passwords; email is stored only as an HMAC.
+model AuthAuditLog {
+  id        String         @id @default(cuid())
+  event     AuthAuditEvent
+  userId    String?        @map("user_id")
+  tenantId  String?        @map("tenant_id")
+  emailHash String         @map("email_hash")
+  ip        String?
+  userAgent String?        @map("user_agent")
+  reason    String?
+  createdAt DateTime       @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@index([emailHash])
+  @@index([createdAt])
+  @@map("auth_audit_logs")
+}
+
+/// BE-07: a user's request to join a branch with a role. One row per user; a rejected
+/// request is reused (set back to PENDING) when the user resubmits.
+model StaffRegistrationRequest {
+  id                String                  @id @default(cuid())
+  userId            String                  @unique @map("user_id")
+  tenantId          String                  @map("tenant_id")
+  shopId            String                  @map("shop_id")
+  role              UserRole
+  jobTitle          String                  @map("job_title")
+  employeeId        String?                 @map("employee_id")
+  approverId        String?                 @map("approver_id")
+  noteToAdmin       String?                 @map("note_to_admin")
+  preferredLanguage String                  @default("en") @map("preferred_language")
+  posEnabled        Boolean                 @default(false) @map("pos_enabled")
+  invitationId      String?                 @map("invitation_id")
+  status            StaffRegistrationStatus @default(PENDING)
+  submittedAt       DateTime                @default(now()) @map("submitted_at")
+  reviewedAt        DateTime?               @map("reviewed_at")
+  reviewedById      String?                 @map("reviewed_by_id")
+  rejectReason      String?                 @map("reject_reason")
+  createdAt         DateTime                @default(now()) @map("created_at")
+  updatedAt         DateTime                @default(now()) @updatedAt @map("updated_at")
+
+  @@index([shopId, status])
+  @@index([tenantId])
+  @@map("staff_registration_requests")
+}
+
+/// Invitation that lets someone request the ADMIN role for a company/branch. Only the hash is stored.
+model Invitation {
+  id           String    @id @default(cuid())
+  tokenHash    String    @unique @map("token_hash")
+  tenantId     String    @map("tenant_id")
+  shopId       String    @map("shop_id")
+  role         UserRole  @default(ADMIN)
+  email        String?
+  expiresAt    DateTime  @map("expires_at")
+  usedAt       DateTime? @map("used_at")
+  usedByUserId String?   @map("used_by_user_id")
+  createdById  String?   @map("created_by_id")
+  createdAt    DateTime  @default(now()) @map("created_at")
+
+  @@index([tenantId])
+  @@map("invitations")
+}
+
+/// Stored result of an idempotent POST, replayed when the same key is sent again.
+model IdempotencyKey {
+  id           String   @id @default(cuid())
+  userId       String   @map("user_id")
+  endpoint     String
+  key          String
+  requestHash  String   @map("request_hash")
+  statusCode   Int      @map("status_code")
+  responseBody Json     @map("response_body")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@unique([userId, endpoint, key])
+  @@map("idempotency_keys")
 }

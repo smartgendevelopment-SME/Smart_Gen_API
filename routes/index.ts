@@ -25,6 +25,7 @@ import {
   sendVerification as sendShopVerification,
 } from "@/controllers/shop.controller";
 import taskRouter from "@/routes/task.routes";
+import registerRouter from "@/routes/register.routes";
 
 const router = Router();
 
@@ -36,6 +37,7 @@ router.get("/health", (_req, res) => {
 
 // Public routes
 router.use("/v1/auth", authRouter);
+router.use("/v1/register", registerRouter); // registration token, not access token
 router.get("/v1/users/verify-email", verifyEmail);
 router.use("/v1/onboarding", onboardingRouter);
 router.use("/v1/admin", adminRouter);

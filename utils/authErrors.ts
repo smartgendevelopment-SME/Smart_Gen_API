@@ -5,6 +5,7 @@
 export const AUTH_ERRORS = {
   VALIDATION_ERROR: { status: 400, message: "email and password are required" },
   INVALID_CREDENTIALS: { status: 401, message: "Invalid email or password" },
+  REGISTRATION_INCOMPLETE: { status: 403, message: "Please complete your registration request" },
   ACCOUNT_PENDING: { status: 403, message: "Your account is awaiting approval" },
   ACCOUNT_REJECTED: { status: 403, message: "Your account request was not approved" },
   ACCOUNT_DISABLED: { status: 403, message: "Your account has been disabled. Contact your administrator." },

@@ -25,6 +25,7 @@ function roleToLabel(role: UserRole): string {
     MANAGER: "Manager",
     TECHNICIAN: "Technician",
     CUSTOMER: "Customer",
+    FRONT_DESK: "Front Desk",
   };
   return labels[role];
 }

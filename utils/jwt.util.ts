@@ -10,6 +10,8 @@ export type AccessTokenClaims = {
   role: JwtRole;
   tenantId: string;
   shopId: string | null;
+  /** Issued-at, seconds since epoch (set by jsonwebtoken). */
+  iat?: number;
 };
 
 export type RefreshTokenClaims = {
@@ -50,6 +52,7 @@ export function verifyAccessToken(token: string): AccessTokenClaims {
     role: decoded.role as JwtRole,
     tenantId: String(decoded.tenantId),
     shopId: decoded.shopId === null || decoded.shopId === undefined ? null : String(decoded.shopId),
+    iat: typeof decoded.iat === "number" ? decoded.iat : undefined,
   };
 }
 

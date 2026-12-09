@@ -5,7 +5,8 @@ import { logger } from "@/config/logger.config";
 import { hashEmail } from "@/services/auth/loginAttempt.service";
 import { normaliseEmail } from "@/services/auth/signIn.service";
 import { logAuthEvent } from "@/services/auth/authAudit.service";
-import { sendPasswordResetEmail } from "@/services/email/email.service";
+import { sendPasswordChangedEmail, sendPasswordResetEmail } from "@/services/email/email.service";
+import { checkPasswordPolicy, PASSWORD_HISTORY_DEPTH } from "@/utils/passwordPolicy";
 
 export const RESET_COOLDOWN_SECONDS = 45;
 export const RESET_DAILY_LIMIT_PER_EMAIL = 5;
@@ -154,23 +155,139 @@ async function issueResetToken(email: string, emailHash: string, ctx: { ip: stri
   }).catch((e) => logger.warn({ err: e?.message, userId: user.id }, "[PasswordReset] email failed"));
 }
 
-/**
- * Sets a new password from a reset token. Single use: the token is claimed with a conditional
- * update, so two parallel calls can't both succeed.
- */
-export async function completePasswordReset(token: string, newPassword: string): Promise<void> {
-  const stored = await prisma.passwordResetToken.findUnique({ where: { tokenHash: hashResetToken(token) } });
-  if (!stored || stored.usedAt || stored.expiresAt < new Date()) {
-    throw { status: 400, message: "Invalid or expired reset token" };
-  }
+// ── BE-04: validate link + reset password ────────────────────────────────
 
-  const passwordHash = await bcrypt.hash(newPassword, 12);
-  await prisma.$transaction(async (tx) => {
-    const claimed = await tx.passwordResetToken.updateMany({
-      where: { id: stored.id, usedAt: null },
-      data: { usedAt: new Date() },
+export type ResetErrorCode = "VALIDATION_ERROR" | "LINK_EXPIRED" | "PASSWORD_POLICY" | "PASSWORD_REUSED";
+
+const RESET_ERRORS: Record<ResetErrorCode, { status: number; message: string }> = {
+  VALIDATION_ERROR: { status: 400, message: "token and new_password are required" },
+  LINK_EXPIRED: { status: 410, message: "This reset link has expired or was already used. Please request a new one." },
+  PASSWORD_POLICY: { status: 422, message: "Password does not meet the requirements" },
+  PASSWORD_REUSED: { status: 422, message: "You can't reuse one of your last 5 passwords" },
+};
+
+export class ResetError extends Error {
+  public readonly status: number;
+  constructor(
+    public readonly code: ResetErrorCode,
+    public readonly details?: Record<string, unknown>,
+  ) {
+    super(RESET_ERRORS[code].message);
+    this.status = RESET_ERRORS[code].status;
+  }
+  toJSON() {
+    return { success: false, code: this.code, message: this.message, ...this.details };
+  }
+}
+
+/** "tech@be02.test" -> "t**h@be02.test" */
+export function maskEmail(email: string): string {
+  const [local, domain] = email.split("@");
+  if (!domain) return "***";
+  const masked = local.length <= 2 ? `${local[0]}*` : `${local[0]}${"*".repeat(Math.min(local.length - 2, 6))}${local[local.length - 1]}`;
+  return `${masked}@${domain}`;
+}
+
+/** Usable token = known hash, not used, not expired. Unknown, used and expired all look the same (410). */
+export async function validateResetToken(token: string): Promise<{ email_masked: string }> {
+  if (!token) throw new ResetError("LINK_EXPIRED");
+  const rows = await prisma.$queryRawUnsafe<Array<{ email: string | null }>>(
+    `SELECT u.email FROM "PasswordResetToken" t JOIN "User" u ON u.id = t."userId"
+      WHERE t."tokenHash" = $1 AND t."usedAt" IS NULL AND t."expiresAt" > ${NOW_UTC}`,
+    hashResetToken(token),
+  );
+  if (!rows[0]?.email) throw new ResetError("LINK_EXPIRED");
+  return { email_masked: maskEmail(rows[0].email) };
+}
+
+/**
+ * Sets a new password from a reset token, in one transaction:
+ * lock token row -> check usable -> policy -> last 5 passwords -> update password ->
+ * save old hash to history -> burn token (and any other open tokens) -> revoke all sessions -> audit.
+ * A policy or reuse failure does not burn the token, so the user can try another password.
+ */
+export async function resetPassword(
+  token: string,
+  newPassword: string,
+  ctx: { ip?: string; userAgent?: string },
+): Promise<void> {
+  const tokenHash = hashResetToken(token);
+
+  const user = await prisma.$transaction(
+    async (tx) => {
+      // Row lock: a parallel submit with the same token waits here, then sees used_at and gets 410.
+      const rows = await tx.$queryRawUnsafe<Array<{ id: string; userId: string; usable: boolean }>>(
+        `SELECT id, "userId", ("usedAt" IS NULL AND "expiresAt" > ${NOW_UTC}) AS usable
+           FROM "PasswordResetToken" WHERE "tokenHash" = $1 FOR UPDATE`,
+        tokenHash,
+      );
+      const row = rows[0];
+      if (!row || !row.usable) throw new ResetError("LINK_EXPIRED");
+
+      const failed = checkPasswordPolicy(newPassword);
+      if (failed.length) throw new ResetError("PASSWORD_POLICY", { failed_rules: failed });
+
+      const account = await tx.user.findUnique({
+        where: { id: row.userId },
+        select: { id: true, email: true, fullName: true, tenantId: true, password: true },
+      });
+      if (!account) throw new ResetError("LINK_EXPIRED");
+
+      // Current password + the previous ones, newest first: PASSWORD_HISTORY_DEPTH in total.
+      const history = await tx.passwordHistory.findMany({
+        where: { userId: account.id },
+        orderBy: { createdAt: "desc" },
+        take: PASSWORD_HISTORY_DEPTH - 1,
+        select: { passwordHash: true },
+      });
+      const recent = [account.password, ...history.map((h) => h.passwordHash)];
+      const matches = await Promise.all(recent.map((h) => bcrypt.compare(newPassword, h).catch(() => false)));
+      if (matches.some(Boolean)) throw new ResetError("PASSWORD_REUSED");
+
+      const now = new Date();
+      const newHash = await bcrypt.hash(newPassword, 12);
+
+      await tx.passwordHistory.create({ data: { userId: account.id, passwordHash: account.password, createdAt: now } });
+      // Keep only what the reuse check needs.
+      const keep = await tx.passwordHistory.findMany({
+        where: { userId: account.id },
+        orderBy: { createdAt: "desc" },
+        take: PASSWORD_HISTORY_DEPTH - 1,
+        select: { id: true },
+      });
+      await tx.passwordHistory.deleteMany({ where: { userId: account.id, id: { notIn: keep.map((k) => k.id) } } });
+
+      // Sign out everywhere: refresh tokens revoked, access tokens issued before now rejected.
+      await tx.user.update({
+        where: { id: account.id },
+        data: { password: newHash, sessionsValidAfter: now },
+      });
+      await tx.passwordResetToken.updateMany({ where: { userId: account.id, usedAt: null }, data: { usedAt: now } });
+      await tx.refreshToken.updateMany({ where: { userId: account.id, revokedAt: null }, data: { revokedAt: now } });
+
+      await tx.authAuditLog.create({
+        data: {
+          event: "PASSWORD_RESET_COMPLETED",
+          userId: account.id,
+          tenantId: account.tenantId,
+          emailHash: hashEmail((account.email ?? "").toLowerCase()),
+          ip: ctx.ip ?? null,
+          userAgent: ctx.userAgent?.slice(0, 512) ?? null,
+          reason: "sessions_revoked",
+        },
+      });
+      return account;
+    },
+    { timeout: 15_000 },
+  );
+
+  // Not awaited: the response must not wait for the email.
+  if (user.email) {
+    const email = user.email;
+    setImmediate(() => {
+      sendPasswordChangedEmail(user.id, email, user.fullName).catch((e) =>
+        logger.warn({ err: e?.message, userId: user.id }, "[PasswordReset] password-changed email failed"),
+      );
     });
-    if (claimed.count !== 1) throw { status: 400, message: "Invalid or expired reset token" };
-    await tx.user.update({ where: { id: stored.userId }, data: { password: passwordHash } });
-  });
+  }
 }

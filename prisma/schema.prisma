@@ -33,6 +33,7 @@ enum AuthAuditEvent {
   REQUEST_APPROVED
   REQUEST_REJECTED
   PASSWORD_RESET_REQUESTED
+  PASSWORD_RESET_COMPLETED
 }
 
 enum StaffRegistrationStatus {
@@ -169,6 +170,8 @@ model User {
   status          UserStatus @default(APPROVED)
   /// Company owner: can manage every branch of the tenant. Other ADMINs are scoped by user_branch_roles.
   isSuperAdmin    Boolean    @default(false)
+  /// Access tokens issued before this time are rejected (set on password reset: "sign out everywhere").
+  sessionsValidAfter DateTime?
   twoFactorEnabled Boolean @default(false)
   twoFactorSecret  String?
   createdAt       DateTime @default(now())
@@ -183,6 +186,7 @@ model User {
   emailVerificationTokens EmailVerificationToken[]
   passwordResetTokens     PasswordResetToken[]
   emailLogs               EmailLog[]
+  passwordHistory         PasswordHistory[]
   repairPartsUsed         RepairPartsUsed[]
   appointments            Appointment[] @relation("TechnicianAppointments")
   repairNotes             RepairNote[]
@@ -832,4 +836,17 @@ model PasswordResetRequest {
   @@index([emailHash, createdAt])
   @@index([ip, createdAt])
   @@map("password_reset_requests")
+}
+
+/// Previous password hashes, used to block reuse of the last 5 passwords (BE-04).
+model PasswordHistory {
+  id           String   @id @default(cuid())
+  userId       String   @map("user_id")
+  passwordHash String   @map("password_hash")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("password_history")
 }

@@ -5,8 +5,10 @@ import { signIn as signInUser } from "@/services/auth/signIn.service";
 import { AuthError } from "@/utils/authErrors";
 import { logger } from "@/config/logger.config";
 import {
-  completePasswordReset,
   requestPasswordReset,
+  resetPassword as resetPasswordWithToken,
+  ResetError,
+  validateResetToken,
   RESET_COOLDOWN_SECONDS,
   ResetRateLimitError,
 } from "@/services/auth/passwordReset.service";
@@ -202,25 +204,51 @@ export const forgotPassword = async (req: Request, res: Response) => {
   }
 };
 
-export const resetPassword = async (req: Request, res: Response) => {
-  const { token, password } = req.body as { token?: string; password?: string };
-  if (!token || !password) {
-    return res.status(400).json({ success: false, message: "Token and password are required" });
-  }
+function sendResetError(res: Response, error: any, where: string) {
+  if (error instanceof ResetError) return res.status(error.status).json(error.toJSON());
+  logger.error({ err: error?.message }, `[Reset] ${where} unexpected failure`);
+  return res.status(500).json({ success: false, code: "INTERNAL_ERROR", message: "Unexpected failure" });
+}
 
+/** GET /v1/auth/reset/validate?token= (BE-04) */
+export const validateReset = async (req: Request, res: Response) => {
   try {
-    await completePasswordReset(token, password);
-    return res.status(200).json({
-      success: true,
-      message: "Password has been reset successfully",
-    });
-  } catch (error: any) {
-    return res.status(error.status ?? 500).json({
-      success: false,
-      message: error.message ?? "Failed to reset password",
-    });
+    const token = typeof req.query.token === "string" ? req.query.token : "";
+    return res.status(200).json(await validateResetToken(token));
+  } catch (error) {
+    return sendResetError(res, error, "validate");
   }
 };
+
+/** POST /v1/auth/reset { token, new_password } -> 204 (BE-04) */
+export const resetPasswordV2 = async (req: Request, res: Response) => {
+  const { token, new_password } = (req.body ?? {}) as { token?: unknown; new_password?: unknown };
+  if (typeof token !== "string" || !token || typeof new_password !== "string") {
+    return sendResetError(res, new ResetError("VALIDATION_ERROR"), "reset");
+  }
+  try {
+    await resetPasswordWithToken(token, new_password, { ip: clientIp(req), userAgent: req.get("user-agent") });
+    res.clearCookie(REFRESH_COOKIE, refreshCookieOptions());
+    return res.status(204).send();
+  } catch (error) {
+    return sendResetError(res, error, "reset");
+  }
+};
+
+/** Legacy POST /v1/auth/reset-password { token, password }. Same rules as /auth/reset; kept for older clients. */
+export const resetPassword = async (req: Request, res: Response) => {
+  const { token, password } = (req.body ?? {}) as { token?: unknown; password?: unknown };
+  if (typeof token !== "string" || !token || typeof password !== "string") {
+    return res.status(400).json({ success: false, message: "Token and password are required" });
+  }
+  try {
+    await resetPasswordWithToken(token, password, { ip: clientIp(req), userAgent: req.get("user-agent") });
+    return res.status(200).json({ success: true, message: "Password has been reset successfully" });
+  } catch (error) {
+    return sendResetError(res, error, "reset-password");
+  }
+};
+
 export const updateMe = async (req: AuthRequest, res: Response) => {
   if (!req.user) {
     return res.status(401).json({ success: false, message: "Authentication required" });

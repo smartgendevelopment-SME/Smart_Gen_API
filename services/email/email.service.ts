@@ -299,3 +299,39 @@ export const sendRegistrationResultEmail = async (
   });
   throw lastError;
 };
+
+/** BE-04 PASSWORD_CHANGED email: confirms the reset and warns if it wasn't the user. */
+export const sendPasswordChangedEmail = async (userId: string, email: string, name: string) => {
+  const escapeHtml = (v: string) =>
+    v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
+  let attempts = 0;
+  let lastError: any = null;
+  while (attempts < MAX_RETRIES) {
+    attempts++;
+    try {
+      await transporter.sendMail({
+        from: process.env.SMTP_FROM,
+        to: email,
+        subject: "Your password was changed - SRM",
+        headers: { "X-Template": "PASSWORD_CHANGED" },
+        html: `
+          <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+            <p>Hi ${escapeHtml(name)},</p>
+            <p>Your password was just changed, and you have been signed out on all devices.</p>
+            <p>If you didn't do this, reset your password straight away and contact your administrator.</p>
+          </div>
+        `,
+      });
+      await prisma.emailLog.create({ data: { userId, email, type: "PASSWORD_CHANGED", status: "SENT", attempts } });
+      return;
+    } catch (error: any) {
+      lastError = error;
+      if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
+    }
+  }
+  await prisma.emailLog.create({
+    data: { userId, email, type: "PASSWORD_CHANGED", status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
+  });
+  throw lastError;
+};

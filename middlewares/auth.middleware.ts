@@ -1,8 +1,9 @@
 import { Request, Response, NextFunction } from "express";
 import { verifyAccessToken } from "@/utils/jwt.util";
 import type { AuthRequest, AuthUser } from "@/types/auth.types";
+import { prisma } from "@/db/prisma";
 
-export function authenticate(req: Request, res: Response, next: NextFunction) {
+export async function authenticate(req: Request, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
   if (!header || !header.startsWith("Bearer ")) {
     return res.status(401).json({ success: false, message: "Authorization header missing or malformed" });
@@ -10,19 +11,34 @@ export function authenticate(req: Request, res: Response, next: NextFunction) {
 
   const token = header.split(" ")[1];
 
+  let claims;
   try {
-    const claims = verifyAccessToken(token);
-    (req as AuthRequest).user = {
-      id: claims.sub,
-      email: claims.email,
-      role: claims.role,
-      tenantId: claims.tenantId,
-      shopId: claims.shopId,
-    };
-    return next();
+    claims = verifyAccessToken(token);
   } catch (error) {
     return res.status(401).json({ success: false, message: "Invalid or expired token" });
   }
+
+  // "Sign out everywhere": tokens issued before the user's last password reset are no longer valid.
+  try {
+    const user = await prisma.user.findUnique({ where: { id: claims.sub }, select: { sessionsValidAfter: true } });
+    if (!user) return res.status(401).json({ success: false, message: "Invalid or expired token" });
+    // iat has 1-second precision: round the cutoff up so a token from the same second as the reset is rejected too.
+    const cutoff = user.sessionsValidAfter ? Math.ceil(user.sessionsValidAfter.getTime() / 1000) : 0;
+    if (!claims.iat || claims.iat < cutoff) {
+      return res.status(401).json({ success: false, code: "SESSION_REVOKED", message: "Your session has ended. Please sign in again." });
+    }
+  } catch (error) {
+    return next(error);
+  }
+
+  (req as AuthRequest).user = {
+    id: claims.sub,
+    email: claims.email,
+    role: claims.role,
+    tenantId: claims.tenantId,
+    shopId: claims.shopId,
+  };
+  return next();
 }
 
 export function authorizeRoles(...roles: Array<AuthUser["role"]>) {

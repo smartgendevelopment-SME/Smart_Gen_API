@@ -32,6 +32,7 @@ enum AuthAuditEvent {
   REGISTRATION_SUBMITTED
   REQUEST_APPROVED
   REQUEST_REJECTED
+  PASSWORD_RESET_REQUESTED
 }
 
 enum StaffRegistrationStatus {
@@ -194,17 +195,18 @@ model User {
 
 
 model PasswordResetToken {
-  id        String   @id @default(cuid())
+  id        String    @id @default(cuid())
   userId    String
-  token     String   @unique
+  /// SHA-256 (hex) of the token sent by email. The token itself is never stored.
+  tokenHash String    @unique
   expiresAt DateTime
-  used      Boolean  @default(false)
-  createdAt DateTime @default(now())
+  /// Set when the token is used, or when a newer reset request replaces it.
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
-  @@index([token])
 }
 
 model RefreshToken {
@@ -818,4 +820,16 @@ model UserBranchRole {
   @@index([shopId, role])
   @@index([tenantId])
   @@map("user_branch_roles")
+}
+
+/// One row per accepted forgot-password request (known or unknown email). Used for rate limits (BE-03).
+model PasswordResetRequest {
+  id        String   @id @default(cuid())
+  emailHash String   @map("email_hash")
+  ip        String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([emailHash, createdAt])
+  @@index([ip, createdAt])
+  @@map("password_reset_requests")
 }

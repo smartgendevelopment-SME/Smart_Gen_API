@@ -1,5 +1,6 @@
 import type { Prisma, UserRole } from "@prisma/client";
 import { prisma } from "@/db/prisma";
+import { runAsSystem } from "@/db/rlsContext";
 import { logger } from "@/config/logger.config";
 import { RegistrationError } from "@/utils/registrationErrors";
 import { getAdminBranchIds } from "@/services/auth/branches.service";
@@ -16,20 +17,24 @@ type Actor = {
 
 /** The caller, re-read from the database (the JWT may be stale). Must be an active, approved user. */
 async function loadActor(actorId: string): Promise<Actor> {
-  const actor = await prisma.user.findUnique({
-    where: { id: actorId },
-    select: { id: true, role: true, tenantId: true, shopId: true, isSuperAdmin: true, status: true, isActive: true },
-  });
+  // BE-09: authorization lookups run as system, so the explicit checks below decide 403 vs 404.
+  const actor = await runAsSystem(() =>
+    prisma.user.findUnique({
+      where: { id: actorId },
+      select: { id: true, role: true, tenantId: true, shopId: true, isSuperAdmin: true, status: true, isActive: true },
+    }),
+  );
   if (!actor || actor.status !== "APPROVED" || !actor.isActive) throw new RegistrationError("NOT_BRANCH_ADMIN");
   return actor;
 }
 
 /** Loads a request the actor may act on: 404 outside their company, 403 outside their branches. */
 async function loadRequestForAdmin(actor: Actor, requestId: string) {
-  const request = await prisma.staffRegistrationRequest.findUnique({ where: { id: requestId } });
+  // System read so another branch's request gives 403 NOT_BRANCH_ADMIN (RLS would hide it as 404).
+  const request = await runAsSystem(() => prisma.staffRegistrationRequest.findUnique({ where: { id: requestId } }));
   if (!request || request.tenantId !== actor.tenantId) throw new RegistrationError("REQUEST_NOT_FOUND");
 
-  const adminOf = await getAdminBranchIds(actor);
+  const adminOf = await runAsSystem(() => getAdminBranchIds(actor));
   if (adminOf !== "all" && !adminOf.includes(request.shopId)) throw new RegistrationError("NOT_BRANCH_ADMIN");
   return request;
 }

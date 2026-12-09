@@ -7,8 +7,10 @@
     "dev": "nodemon --watch . --ext ts --exec \"ts-node -r tsconfig-paths/register index.ts\"",
     "start": "ts-node -r tsconfig-paths/register index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "postinstall": "prisma generate"
+    "test": "TS_NODE_TRANSPILE_ONLY=1 node --test --test-concurrency=1 --test-force-exit -r ts-node/register -r tsconfig-paths/register -r ./tests/setup.ts tests/rls/*.test.ts",
+    "postinstall": "prisma generate",
+    "test:rls": "TS_NODE_TRANSPILE_ONLY=1 node --test --test-concurrency=1 --test-force-exit -r ts-node/register -r tsconfig-paths/register -r ./tests/setup.ts tests/rls/*.test.ts",
+    "rls:generate": "ts-node -r tsconfig-paths/register rls/generate-policies.ts"
   },
   "repository": {
     "type": "git",

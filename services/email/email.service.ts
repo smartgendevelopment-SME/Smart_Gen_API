@@ -1,5 +1,11 @@
 import { prisma } from "@/db/prisma";
+import { runAsSystem } from "@/db/rlsContext";
 import { transporter } from "@/config/email.config";
+
+/** BE-09: EmailLog is service-role only (no RLS access for app users), so log writes run as system. */
+const emailLog = {
+  create: (args: Parameters<typeof prisma.emailLog.create>[0]) => runAsSystem(() => prisma.emailLog.create(args)),
+};
 
 const MAX_RETRIES = 3;
 const RETRY_DELAY_MS = 2000;
@@ -39,7 +45,7 @@ export const sendVerificationEmail = async (
           </div>
         `,
       });
-      await prisma.emailLog.create({ data: { userId, email, type: "verification", status: "SENT", attempts } });
+      await emailLog.create({ data: { userId, email, type: "verification", status: "SENT", attempts } });
       return;
     } catch (error: any) {
       lastError = error;
@@ -87,7 +93,7 @@ export const sendPasswordResetEmail = async (
           </div>
         `,
       });
-      await prisma.emailLog.create({ data: { userId, email, type: "RESET_PASSWORD", status: "SENT", attempts } });
+      await emailLog.create({ data: { userId, email, type: "RESET_PASSWORD", status: "SENT", attempts } });
       return;
     } catch (error: any) {
       lastError = error;
@@ -95,7 +101,7 @@ export const sendPasswordResetEmail = async (
     }
   }
 
-  await prisma.emailLog.create({
+  await emailLog.create({
     data: { userId, email, type: "RESET_PASSWORD", status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
   });
   throw lastError;
@@ -163,7 +169,7 @@ export const sendPaymentConfirmationEmail = async (
         `,
       });
 
-      await prisma.emailLog.create({
+      await emailLog.create({
         data: { userId, email, type: "payment_confirmation", status: "SENT", attempts },
       });
 
@@ -175,7 +181,7 @@ export const sendPaymentConfirmationEmail = async (
     }
   }
 
-  await prisma.emailLog.create({
+  await emailLog.create({
     data: {
       userId,
       email,
@@ -243,14 +249,14 @@ export const sendAdminNewRequestEmail = async (
           </div>
         `,
       });
-      await prisma.emailLog.create({ data: { userId: admin.id, email: admin.email, type: "ADMIN_NEW_REQUEST", status: "SENT", attempts } });
+      await emailLog.create({ data: { userId: admin.id, email: admin.email, type: "ADMIN_NEW_REQUEST", status: "SENT", attempts } });
       return;
     } catch (error: any) {
       lastError = error;
       if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
     }
   }
-  await prisma.emailLog.create({
+  await emailLog.create({
     data: { userId: admin.id, email: admin.email, type: "ADMIN_NEW_REQUEST", status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
   });
   throw lastError;
@@ -287,14 +293,14 @@ export const sendRegistrationResultEmail = async (
         html: `<div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
                  <p>Hi ${escapeHtml(user.name)},</p>${bodyHtml}</div>`,
       });
-      await prisma.emailLog.create({ data: { userId: user.id, email: user.email, type, status: "SENT", attempts } });
+      await emailLog.create({ data: { userId: user.id, email: user.email, type, status: "SENT", attempts } });
       return;
     } catch (error: any) {
       lastError = error;
       if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
     }
   }
-  await prisma.emailLog.create({
+  await emailLog.create({
     data: { userId: user.id, email: user.email, type, status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
   });
   throw lastError;
@@ -323,14 +329,14 @@ export const sendPasswordChangedEmail = async (userId: string, email: string, na
           </div>
         `,
       });
-      await prisma.emailLog.create({ data: { userId, email, type: "PASSWORD_CHANGED", status: "SENT", attempts } });
+      await emailLog.create({ data: { userId, email, type: "PASSWORD_CHANGED", status: "SENT", attempts } });
       return;
     } catch (error: any) {
       lastError = error;
       if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
     }
   }
-  await prisma.emailLog.create({
+  await emailLog.create({
     data: { userId, email, type: "PASSWORD_CHANGED", status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
   });
   throw lastError;

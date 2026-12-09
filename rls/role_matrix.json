@@ -1,0 +1,59 @@
+{
+  "description": "BE-09 role x branch permission matrix. Single source of truth: rls/generate-policies.ts turns it into rls/policies.sql (RLS policies) and tests/rls reads it to build the permission tests. Edit this file, then run `npm run rls:generate`.",
+  "db_role": "app_user",
+  "roles": ["ADMIN", "MANAGER", "TECHNICIAN", "FRONT_DESK", "CUSTOMER"],
+  "role_groups": {
+    "STAFF": ["ADMIN", "MANAGER", "TECHNICIAN", "FRONT_DESK"],
+    "LEADS": ["ADMIN", "MANAGER"],
+    "WORKSHOP": ["ADMIN", "MANAGER", "TECHNICIAN"],
+    "DESK": ["ADMIN", "MANAGER", "FRONT_DESK"],
+    "ADMIN": ["ADMIN"],
+    "NONE": []
+  },
+  "notes": [
+    "A role applies per branch: the user's role in user_branch_roles for that branch, or their User.role in their primary branch (User.shopId).",
+    "The company super admin (User.isSuperAdmin) acts as ADMIN in every branch of their own company and never in another company.",
+    "kind=branch: the row carries the branch id itself. kind=child: the row inherits the branch of its parent row. kind=custom: hand-written policies in the generator. kind=system: no access for app_user at all (service role only).",
+    "delete=NONE on a table with deleted_at means delete is soft only (UPDATE deleted_at)."
+  ],
+  "tables": {
+    "Customer":            { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "select": "STAFF", "insert": "STAFF",    "update": "STAFF",    "delete": "LEADS" },
+    "CustomerNote":        { "kind": "child",  "parent": "Customer", "parent_key": "customerId",          "select": "STAFF", "insert": "STAFF",    "update": "LEADS",    "delete": "LEADS" },
+    "Device":              { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "select": "STAFF", "insert": "STAFF",    "update": "STAFF",    "delete": "LEADS" },
+    "Repair":              { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "select": "STAFF", "insert": "STAFF",    "update": "STAFF",    "delete": "LEADS" },
+    "RepairNote":          { "kind": "child",  "parent": "Repair", "parent_key": "repairId",              "select": "STAFF", "insert": "STAFF",    "update": "LEADS",    "delete": "LEADS" },
+    "RepairTimelineEvent": { "kind": "child",  "parent": "Repair", "parent_key": "repairId",              "select": "STAFF", "insert": "STAFF",    "update": "NONE",     "delete": "ADMIN" },
+    "Photo":               { "kind": "child",  "parent": "Repair", "parent_key": "repairId", "tenant_column": "tenantId", "select": "STAFF", "insert": "STAFF", "update": "WORKSHOP", "delete": "LEADS" },
+    "RepairPartsUsed":     { "kind": "child",  "parent": "Repair", "parent_key": "repairId",              "select": "STAFF", "insert": "WORKSHOP", "update": "WORKSHOP", "delete": "LEADS" },
+    "Payment":             { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "select": "STAFF", "insert": "STAFF",    "update": "STAFF",    "delete": "LEADS" },
+    "PartsInventory":      { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "select": "STAFF", "insert": "LEADS",    "update": "WORKSHOP", "delete": "LEADS" },
+    "Supplier":            { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "select": "STAFF", "insert": "LEADS",    "update": "LEADS",    "delete": "LEADS" },
+    "PurchaseOrder":       { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "select": "STAFF", "insert": "LEADS",    "update": "LEADS",    "delete": "LEADS" },
+    "PurchaseOrderItem":   { "kind": "child",  "parent": "PurchaseOrder", "parent_key": "purchaseOrderId", "select": "STAFF", "insert": "LEADS",  "update": "LEADS",    "delete": "LEADS" },
+    "PurchaseOrderAudit":  { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "actor_column": "adminId", "select": "LEADS", "insert": "LEADS", "update": "NONE", "delete": "NONE" },
+    "Appointment":         { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "select": "STAFF", "insert": "STAFF",    "update": "STAFF",    "delete": "DESK" },
+    "Task":                { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "select": "STAFF", "insert": "LEADS",    "update": "WORKSHOP", "delete": "NONE", "soft_delete_column": "deletedAt" },
+    "StaffRole":           { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "select": "STAFF", "insert": "ADMIN",    "update": "ADMIN",    "delete": "ADMIN" },
+    "Notification":        { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "null_branch_is_tenant_wide": true, "select": "STAFF", "insert": "STAFF", "update": "STAFF", "delete": "LEADS" },
+    "ShopSettings":        { "kind": "branch", "branch_column": "tenantId",                           "select": "STAFF", "insert": "LEADS",    "update": "LEADS",    "delete": "NONE" },
+    "invitations":         { "kind": "branch", "branch_column": "shop_id", "tenant_column": "tenant_id", "select": "ADMIN", "insert": "ADMIN",  "update": "ADMIN",    "delete": "ADMIN" },
+
+    "Tenant":                      { "kind": "custom", "select": "own company (any staff role)", "insert": "nobody", "update": "super admin", "delete": "nobody" },
+    "Shop":                        { "kind": "custom", "select": "branches the user belongs to (STAFF)", "insert": "super admin", "update": "ADMIN of that branch", "delete": "super admin" },
+    "User":                        { "kind": "custom", "select": "own row; colleagues who share a branch; applicants to branches the user administers; super admin: whole company", "insert": "ADMIN of the new user's branch", "update": "own row (no role/branch/status change); ADMIN of the user's branch or of their request's branch", "delete": "ADMIN of the user's branch, never self" },
+    "user_branch_roles":           { "kind": "custom", "select": "own rows; ADMIN of that branch", "insert": "ADMIN of that branch", "update": "ADMIN of that branch", "delete": "ADMIN of that branch" },
+    "staff_registration_requests": { "kind": "custom", "select": "applicant; ADMIN of the requested branch", "insert": "applicant (own row)", "update": "ADMIN of the requested branch", "delete": "nobody" },
+    "auth_audit_logs":             { "kind": "custom", "select": "super admin (company); ADMIN for users of their branches", "insert": "only as yourself (actor_id or user_id = you), own company", "update": "nobody", "delete": "nobody" },
+    "AuditLog":                    { "kind": "custom", "select": "ADMIN of the company", "insert": "LEADS, only as yourself (adminId = you)", "update": "nobody", "delete": "nobody" },
+
+    "RefreshToken":           { "kind": "system" },
+    "PasswordResetToken":     { "kind": "system" },
+    "EmailVerificationToken": { "kind": "system" },
+    "EmailLog":               { "kind": "system" },
+    "RegistrationRequest":    { "kind": "system" },
+    "login_attempts":         { "kind": "system" },
+    "password_reset_requests":{ "kind": "system" },
+    "password_history":       { "kind": "system" },
+    "idempotency_keys":       { "kind": "system" }
+  }
+}

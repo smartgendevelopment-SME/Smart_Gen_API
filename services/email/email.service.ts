@@ -50,18 +50,19 @@ export const sendVerificationEmail = async (
   throw lastError;
 };
 
+/**
+ * BE-03 RESET_PASSWORD email. Sent through the existing SMTP transporter.
+ * `language` is passed through for the BE-11 template system; until that exists the body is English.
+ * The reset link is never printed or logged.
+ */
 export const sendPasswordResetEmail = async (
   userId: string,
   email: string,
-  token: string
+  resetUrl: string,
+  opts: { name: string; language: string; expiresInMinutes: number },
 ) => {
-  const resetUrl = `${process.env.FRONTEND_URL || "http://localhost:3000"}/reset-password?token=${token}`;
-
-  console.log("\n-------------------------------------------");
-  console.log("🛠️  [DEV] PASSWORD RESET LINK GENERATED");
-  console.log(`📧 To: ${email}`);
-  console.log(`🔗 Link: ${resetUrl}`);
-  console.log("-------------------------------------------\n");
+  const escapeHtml = (v: string) =>
+    v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
   let attempts = 0;
   let lastError: any = null;
@@ -73,16 +74,20 @@ export const sendPasswordResetEmail = async (
         from: process.env.SMTP_FROM,
         to: email,
         subject: "Reset your password - SRM",
+        headers: { "X-Template": "RESET_PASSWORD", "Content-Language": opts.language },
         html: `
           <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e5e7eb; border-radius: 8px;">
-            <h2 style="color: #4F46E5; margin-bottom: 24px;">Password Reset Request</h2>
-            <p style="color: #374151; font-size: 16px; line-height: 1.5;">Click the button below to set a new password. This link expires in 30 minutes.</p>
+            <h2 style="color: #4F46E5; margin-bottom: 24px;">Password reset</h2>
+            <p style="color: #374151; font-size: 16px; line-height: 1.5;">Hi ${escapeHtml(opts.name)},</p>
+            <p style="color: #374151; font-size: 16px; line-height: 1.5;">Click the button below to set a new password. This link expires in ${opts.expiresInMinutes} minutes and can be used once.</p>
             <div style="margin: 32px 0;">
               <a href="${resetUrl}" style="background-color: #4F46E5; color: white; padding: 12px 24px; text-decoration: none; border-radius: 8px; font-weight: 600; display: inline-block;">Reset Password</a>
             </div>
+            <p style="color: #6B7280; font-size: 14px;">If you didn't ask for this, you can ignore this email.</p>
           </div>
         `,
       });
+      await prisma.emailLog.create({ data: { userId, email, type: "RESET_PASSWORD", status: "SENT", attempts } });
       return;
     } catch (error: any) {
       lastError = error;
@@ -90,6 +95,9 @@ export const sendPasswordResetEmail = async (
     }
   }
 
+  await prisma.emailLog.create({
+    data: { userId, email, type: "RESET_PASSWORD", status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
+  });
   throw lastError;
 };
 
@@ -205,4 +213,89 @@ export const sendUserPaymentLinkEmail = async (request: any) => {
       </div>
     `,
   });
+};
+/** BE-07: tells a branch admin that a new staff registration request is waiting for review. */
+export const sendAdminNewRequestEmail = async (
+  admin: { id: string; email: string; name: string },
+  details: { requesterName: string; requesterEmail: string; role: string; branchName: string; note: string | null },
+) => {
+  const escapeHtml = (v: string) =>
+    v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+  const reviewUrl = `${process.env.FRONTEND_URL ?? ""}/staff/requests`;
+
+  let attempts = 0;
+  let lastError: any = null;
+  while (attempts < MAX_RETRIES) {
+    attempts++;
+    try {
+      await transporter.sendMail({
+        from: process.env.SMTP_FROM,
+        to: admin.email,
+        subject: `New registration request: ${details.requesterName} (${details.role})`,
+        html: `
+          <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h2 style="color: #4F46E5;">New registration request</h2>
+            <p>Hi ${escapeHtml(admin.name)},</p>
+            <p><strong>${escapeHtml(details.requesterName)}</strong> (${escapeHtml(details.requesterEmail)})
+               asked to join <strong>${escapeHtml(details.branchName)}</strong> as <strong>${escapeHtml(details.role)}</strong>.</p>
+            ${details.note ? `<p>Note: “${escapeHtml(details.note)}”</p>` : ""}
+            <p><a href="${reviewUrl}">Review the request</a></p>
+          </div>
+        `,
+      });
+      await prisma.emailLog.create({ data: { userId: admin.id, email: admin.email, type: "ADMIN_NEW_REQUEST", status: "SENT", attempts } });
+      return;
+    } catch (error: any) {
+      lastError = error;
+      if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
+    }
+  }
+  await prisma.emailLog.create({
+    data: { userId: admin.id, email: admin.email, type: "ADMIN_NEW_REQUEST", status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
+  });
+  throw lastError;
+};
+
+/** BE-08: tells the applicant their registration request was approved or rejected. */
+export const sendRegistrationResultEmail = async (
+  user: { id: string; email: string; name: string },
+  result: { approved: true; role: string; branchName: string } | { approved: false; reason: string; branchName: string },
+) => {
+  const escapeHtml = (v: string) =>
+    v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+  const type = result.approved ? "REQUEST_APPROVED" : "REQUEST_REJECTED";
+  const subject = result.approved
+    ? `You're approved for ${result.branchName}`
+    : `Your registration request for ${result.branchName}`;
+  const bodyHtml = result.approved
+    ? `<p>Your request was approved. You can now sign in to <strong>${escapeHtml(result.branchName)}</strong>
+       as <strong>${escapeHtml(result.role)}</strong>.</p>
+       <p><a href="${process.env.FRONTEND_URL ?? ""}/sign-in">Sign in</a></p>`
+    : `<p>Your request to join <strong>${escapeHtml(result.branchName)}</strong> was not approved.</p>
+       <p>Reason: “${escapeHtml(result.reason)}”</p>
+       <p>You can sign in to update and resubmit your request.</p>`;
+
+  let attempts = 0;
+  let lastError: any = null;
+  while (attempts < MAX_RETRIES) {
+    attempts++;
+    try {
+      await transporter.sendMail({
+        from: process.env.SMTP_FROM,
+        to: user.email,
+        subject,
+        html: `<div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+                 <p>Hi ${escapeHtml(user.name)},</p>${bodyHtml}</div>`,
+      });
+      await prisma.emailLog.create({ data: { userId: user.id, email: user.email, type, status: "SENT", attempts } });
+      return;
+    } catch (error: any) {
+      lastError = error;
+      if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
+    }
+  }
+  await prisma.emailLog.create({
+    data: { userId: user.id, email: user.email, type, status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
+  });
+  throw lastError;
 };

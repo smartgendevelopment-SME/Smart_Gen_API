@@ -5,7 +5,7 @@ import { AuthError, type AuthErrorCode } from "@/utils/authErrors";
 import { createTokensForUser, SIGN_IN_ACCESS_TTL_SECONDS } from "@/services/auth/auth.service";
 import { getUserBranches, type BranchSummary } from "@/services/auth/branches.service";
 import { signRegistrationToken, REGISTRATION_TOKEN_TTL_SECONDS } from "@/utils/jwt.util";
-import { logAuthEvent } from "@/services/auth/authAudit.service";
+import { auditLog } from "@/services/audit/auditLog.service";
 import {
   clearFailedAttempts,
   getLockRemainingSeconds,
@@ -41,12 +41,13 @@ export async function signIn(
 ): Promise<SignInResult> {
   const email = normaliseEmail(input.email);
   const emailHash = hashEmail(email);
-  const audit = { emailHash, ip: ctx.ip, userAgent: ctx.userAgent };
+  const audit = { emailHash, ip: ctx.ip, userAgent: ctx.userAgent, metadata: { source: "sign_in" } };
 
   // 1. Lockout: refuse before looking at the password at all.
   const lockRemaining = await getLockRemainingSeconds(emailHash, ctx.ip);
   if (lockRemaining > 0) {
-    await logAuthEvent({ ...audit, event: "LOGIN_LOCKED", reason: "attempt_while_locked" });
+    // The lockout itself was logged once (LOGIN_LOCKED) when it started; refused attempts are failures.
+    await auditLog({ ...audit, action: "LOGIN_FAILED", reason: "locked" });
     throw new AuthError("TOO_MANY_ATTEMPTS", { retry_after_seconds: lockRemaining });
   }
 
@@ -73,20 +74,15 @@ export async function signIn(
 
   if (!user || !passwordOk) {
     const { lockedNow, lockSeconds } = await recordFailedAttempt(emailHash, ctx.ip);
-    await logAuthEvent({
-      ...audit,
-      event: "LOGIN_FAILED",
-      userId: user?.id,
-      tenantId: user?.tenantId,
-      reason: user ? "bad_password" : "unknown_email",
-    });
+    const target = user ? { targetType: "user" as const, targetId: user.id, tenantId: user.tenantId, branchId: user.shopId } : {};
+    await auditLog({ ...audit, ...target, action: "LOGIN_FAILED", reason: user ? "bad_password" : "unknown_email" });
     if (lockedNow) {
-      await logAuthEvent({
+      await auditLog({
         ...audit,
-        event: "LOGIN_LOCKED",
-        userId: user?.id,
-        tenantId: user?.tenantId,
-        reason: `threshold_reached:${lockSeconds}s`,
+        ...target,
+        action: "LOGIN_LOCKED",
+        reason: "threshold_reached",
+        metadata: { source: "sign_in", lock_seconds: lockSeconds },
       });
     }
     throw new AuthError("INVALID_CREDENTIALS");
@@ -95,7 +91,7 @@ export async function signIn(
   // 3. Account state. Only revealed to someone who knows the password.
   const blocked = accountBlockReason(user);
   if (blocked) {
-    await logAuthEvent({ ...audit, event: "LOGIN_FAILED", userId: user.id, tenantId: user.tenantId, reason: blocked });
+    await auditLog({ ...audit, action: "LOGIN_FAILED", targetType: "user", targetId: user.id, tenantId: user.tenantId, branchId: user.shopId, reason: blocked });
     // Users still in the registration flow get a token that only works on /register/* (BE-07).
     if (REGISTRATION_FLOW_CODES.includes(blocked)) {
       throw new AuthError(blocked, {
@@ -120,12 +116,15 @@ export async function signIn(
     },
   );
 
-  await logAuthEvent({
+  await auditLog({
     ...audit,
-    event: "LOGIN_SUCCESS",
-    userId: user.id,
+    action: "LOGIN_SUCCESS",
+    actorId: user.id,
+    targetType: "user",
+    targetId: user.id,
     tenantId: user.tenantId,
-    reason: input.rememberMe ? "remember_me" : null,
+    branchId: user.shopId,
+    metadata: { source: "sign_in", remember_me: input.rememberMe },
   });
 
   return {

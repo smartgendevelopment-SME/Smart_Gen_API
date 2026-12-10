@@ -34,6 +34,28 @@ BEGIN
   END IF;
 END $$;
 
+-- Audit tables are append-only (BE-10). UPDATE/DELETE/TRUNCATE are revoked from every role, and a
+-- trigger refuses them for any role, the table owner included. A maintenance job that really must
+-- purge rows has to run with session_replication_role = replica (superuser only).
+REVOKE UPDATE, DELETE, TRUNCATE ON "auth_audit_logs", "admin_audit_logs" FROM PUBLIC, app_user;
+
+CREATE OR REPLACE FUNCTION public.audit_append_only() RETURNS trigger
+LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
+BEGIN
+  RAISE EXCEPTION '% is append-only: % is not allowed', TG_TABLE_NAME, TG_OP USING ERRCODE = 'insufficient_privilege';
+END $$;
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['auth_audit_logs', 'admin_audit_logs'] LOOP
+    EXECUTE format('DROP TRIGGER IF EXISTS %I ON %I', t || '_append_only', t);
+    EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION public.audit_append_only()', t || '_append_only', t);
+    EXECUTE format('DROP TRIGGER IF EXISTS %I ON %I', t || '_no_truncate', t);
+    EXECUTE format('CREATE TRIGGER %I BEFORE TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION public.audit_append_only()', t || '_no_truncate', t);
+  END LOOP;
+END $$;
+
 -- 2. Helpers. SECURITY DEFINER so they read users/branches without recursing into RLS;
 --    STABLE so Postgres can evaluate them once per statement. The caller comes from the
 --    transaction-local setting app.user_id; disabled or unapproved users get nothing.
@@ -488,10 +510,10 @@ CREATE POLICY "rls_staff_registration_requests_update" ON staff_registration_req
   USING (shop_id = ANY ((SELECT public.auth_branch_ids('{ADMIN}'::text[]))::text[]) AND tenant_id = (SELECT public.auth_tenant_id()))
   WITH CHECK (shop_id = ANY ((SELECT public.auth_branch_ids('{ADMIN}'::text[]))::text[]) AND tenant_id = (SELECT public.auth_tenant_id()));
 
--- auth_audit_logs (custom): append-only; written only as yourself; read by admins
+-- auth_audit_logs (custom, BE-10): append-only; written only as yourself; read-only for admins by
+-- branch: the company owner sees the whole company, a branch ADMIN the events of their branches.
 CREATE POLICY "rls_auth_audit_logs_select" ON auth_audit_logs FOR SELECT TO app_user
-  USING (tenant_id = (SELECT public.auth_tenant_id()) AND ((SELECT public.is_admin())
-         OR user_id IN (SELECT u."id" FROM "User" u WHERE u."shopId" = ANY ((SELECT public.auth_branch_ids('{ADMIN}'::text[]))::text[]))));
+  USING (tenant_id = (SELECT public.auth_tenant_id()) AND ((SELECT public.is_admin()) OR branch_id = ANY ((SELECT public.auth_branch_ids('{ADMIN}'::text[]))::text[])));
 CREATE POLICY "rls_auth_audit_logs_insert" ON auth_audit_logs FOR INSERT TO app_user
   WITH CHECK (tenant_id = (SELECT public.auth_tenant_id()) AND (actor_id = (SELECT public.auth_user_id()) OR (actor_id IS NULL AND user_id = (SELECT public.auth_user_id()))));
 

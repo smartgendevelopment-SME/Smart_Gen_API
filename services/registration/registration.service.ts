@@ -1,3 +1,4 @@
+import { auditLog } from "@/services/audit/auditLog.service";
 import { prisma } from "@/db/prisma";
 import { logger } from "@/config/logger.config";
 import { v4 as uuidv4 } from "uuid";
@@ -28,6 +29,15 @@ export const createRegistrationRequest = async (data: RegisterShopRequest) => {
     }
   });
 
+  await auditLog({
+    action: "REGISTRATION_SUBMITTED",
+    actorId: null,
+    targetType: "onboarding_request",
+    targetId: request.id,
+    email: data.owner.email,
+    metadata: { source: "shop_onboarding" },
+  });
+
   try {
     await sendAdminApprovalEmail(request);
     logger.info(`[RegistrationService] Admin notification sent for request: ${request.id}`);
@@ -39,7 +49,7 @@ export const createRegistrationRequest = async (data: RegisterShopRequest) => {
 };
 
 export const approveRegistrationRequest = async (token: string) => {
-  logger.info(`[RegistrationService] Approving request with token: ${token}`);
+  logger.info(`[RegistrationService] Approving a registration request`); // never log the token
 
   const request = await prisma.registrationRequest.findUnique({
     where: { approvalToken: token }
@@ -54,9 +64,19 @@ export const approveRegistrationRequest = async (token: string) => {
     throw { status: 400, message: `Request is already ${request.status}` };
   }
 
-  const updatedRequest = await prisma.registrationRequest.update({
-    where: { id: request.id },
-    data: { status: "APPROVED" }
+  const updatedRequest = await prisma.$transaction(async (tx) => {
+    const updated = await tx.registrationRequest.update({
+      where: { id: request.id },
+      data: { status: "APPROVED" }
+    });
+    if (request.status === "PENDING") {
+      // Approved through the link sent to the platform admin: no signed-in actor.
+      await auditLog(
+        { action: "REQUEST_APPROVED", actorId: null, targetType: "onboarding_request", targetId: request.id, email: request.ownerEmail, metadata: { source: "shop_onboarding" } },
+        tx,
+      );
+    }
+    return updated;
   });
 
   try {
@@ -133,7 +153,8 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
         },
       });
 
-      logger.info(`[RegistrationService] Upserting admin user: ${data.owner.email.toLowerCase()}`);
+      const ownerEmail = data.owner.email.toLowerCase();
+      const before = await tx.user.findUnique({ where: { email: ownerEmail }, select: { id: true, role: true, shopId: true } });
       const user = await tx.user.upsert({
         where: { email: data.owner.email.toLowerCase() },
         update: {
@@ -158,6 +179,17 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
         }
       });
 
+      if (!before) {
+        await auditLog(
+          { action: "ACCOUNT_CREATED", actorId: user.id, targetType: "user", targetId: user.id, tenantId: user.tenantId, branchId: user.shopId, email: ownerEmail, metadata: { source: "shop_onboarding", role: "ADMIN", request_id: requestId } },
+          tx,
+        );
+      } else if (before.role !== "ADMIN") {
+        await auditLog(
+          { action: "ROLE_CHANGED", actorId: user.id, targetType: "user", targetId: user.id, tenantId: user.tenantId, branchId: user.shopId, email: ownerEmail, metadata: { source: "shop_onboarding", from_role: before.role, to_role: "ADMIN", request_id: requestId } },
+          tx,
+        );
+      }
       logger.info(`[RegistrationService] Marking request as COMPLETED: ${requestId}`);
       await tx.registrationRequest.update({
         where: { id: requestId },
@@ -167,7 +199,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
       return { tenant, shop, user };
     });
 
-    logger.info(`[RegistrationService] Registration finalized successfully for ${data.owner.email}`);
+    logger.info(`[RegistrationService] Registration finalized for request ${requestId}`);
     return result;
   } catch (error: any) {
     logger.error(`[RegistrationService] TRANSACTION FAILED: ${error.message}`);
@@ -218,7 +250,7 @@ export const resendAdminApprovalEmail = async (id: string) => {
 };
 
 export const createStaffMember = async (data: any) => {
-  logger.info(`[RegistrationService] Creating staff member request for: ${data.email}`);
+  logger.info(`[RegistrationService] Creating staff member request`);
 
   // 1. Verify shopId exists
   const shop = await prisma.shop.findUnique({
@@ -239,7 +271,8 @@ export const createStaffMember = async (data: any) => {
   const hashedPassword = await bcrypt.hash(data.password, 10);
 
   // 4. Create user linked to shop's tenant and shopId
-  const user = await prisma.user.create({
+  const user = await prisma.$transaction(async (tx) => {
+   const created = await tx.user.create({
     data: {
       tenantId: shop.tenantId,
       shopId: shop.id,
@@ -252,6 +285,11 @@ export const createStaffMember = async (data: any) => {
       status: "PENDING",
       isEmailVerified: true
     }
+   });
+   const audit = { actorId: created.id, targetType: "user" as const, targetId: created.id, tenantId: shop.tenantId, branchId: shop.id, email: data.email, metadata: { source: "onboarding_staff_request", role: "TECHNICIAN" } };
+   await auditLog({ ...audit, action: "ACCOUNT_CREATED" }, tx);
+   await auditLog({ ...audit, action: "REGISTRATION_SUBMITTED" }, tx);
+   return created;
   });
 
   logger.info(`[RegistrationService] Successfully created staff ${user.id} in shop ${shop.id}`);

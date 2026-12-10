@@ -4,7 +4,7 @@ import { prisma } from "@/db/prisma";
 import { logger } from "@/config/logger.config";
 import { hashEmail } from "@/services/auth/loginAttempt.service";
 import { normaliseEmail } from "@/services/auth/signIn.service";
-import { logAuthEvent } from "@/services/auth/authAudit.service";
+import { auditLog } from "@/services/audit/auditLog.service";
 import { sendPasswordChangedEmail, sendPasswordResetEmail } from "@/services/email/email.service";
 import { checkPasswordPolicy, PASSWORD_HISTORY_DEPTH } from "@/utils/passwordPolicy";
 
@@ -86,12 +86,13 @@ export async function requestPasswordReset(rawEmail: string, ctx: { ip: string; 
     );
   }).catch(async (err) => {
     if (err instanceof ResetRateLimitError) {
-      await logAuthEvent({
-        event: "PASSWORD_RESET_REQUESTED",
+      await auditLog({
+        action: "PASSWORD_RESET_REQUESTED",
         emailHash,
         ip: ctx.ip,
         userAgent: ctx.userAgent,
-        reason: `rate_limited:${err.limit}`,
+        reason: "rate_limited",
+        metadata: { rate_limited: err.limit },
       });
     }
     throw err;
@@ -106,18 +107,19 @@ export async function requestPasswordReset(rawEmail: string, ctx: { ip: string; 
 }
 
 async function issueResetToken(email: string, emailHash: string, ctx: { ip: string; userAgent?: string }) {
-  const audit = { event: "PASSWORD_RESET_REQUESTED" as const, emailHash, ip: ctx.ip, userAgent: ctx.userAgent };
+  const audit = { action: "PASSWORD_RESET_REQUESTED" as const, emailHash, ip: ctx.ip, userAgent: ctx.userAgent };
 
   const user = await prisma.user.findUnique({
     where: { email },
-    select: { id: true, email: true, fullName: true, tenantId: true, status: true },
+    select: { id: true, email: true, fullName: true, tenantId: true, shopId: true, status: true },
   });
   if (!user || !user.email) {
-    await logAuthEvent({ ...audit, reason: "unknown_email" });
+    await auditLog({ ...audit, reason: "unknown_email" });
     return;
   }
+  const target = { targetType: "user" as const, targetId: user.id, tenantId: user.tenantId, branchId: user.shopId };
   if (!ELIGIBLE_STATUSES.includes(user.status)) {
-    await logAuthEvent({ ...audit, userId: user.id, tenantId: user.tenantId, reason: `not_sent:status_${user.status}` });
+    await auditLog({ ...audit, ...target, reason: "not_sent", metadata: { status: user.status } });
     return;
   }
 
@@ -140,7 +142,7 @@ async function issueResetToken(email: string, emailHash: string, ctx: { ip: stri
   });
 
   // The token is never written to the audit log.
-  await logAuthEvent({ ...audit, userId: user.id, tenantId: user.tenantId, reason: "email_queued" });
+  await auditLog({ ...audit, ...target, reason: "email_queued" });
 
   const latestRequest = await prisma.staffRegistrationRequest.findUnique({
     where: { userId: user.id },
@@ -229,7 +231,7 @@ export async function resetPassword(
 
       const account = await tx.user.findUnique({
         where: { id: row.userId },
-        select: { id: true, email: true, fullName: true, tenantId: true, password: true },
+        select: { id: true, email: true, fullName: true, tenantId: true, shopId: true, password: true },
       });
       if (!account) throw new ResetError("LINK_EXPIRED");
 
@@ -265,17 +267,21 @@ export async function resetPassword(
       await tx.passwordResetToken.updateMany({ where: { userId: account.id, usedAt: null }, data: { usedAt: now } });
       await tx.refreshToken.updateMany({ where: { userId: account.id, revokedAt: null }, data: { revokedAt: now } });
 
-      await tx.authAuditLog.create({
-        data: {
-          event: "PASSWORD_RESET_COMPLETED",
-          userId: account.id,
+      await auditLog(
+        {
+          action: "PASSWORD_RESET_COMPLETED",
+          actorId: account.id,
+          targetType: "user",
+          targetId: account.id,
           tenantId: account.tenantId,
-          emailHash: hashEmail((account.email ?? "").toLowerCase()),
-          ip: ctx.ip ?? null,
-          userAgent: ctx.userAgent?.slice(0, 512) ?? null,
-          reason: "sessions_revoked",
+          branchId: account.shopId,
+          email: account.email,
+          ip: ctx.ip,
+          userAgent: ctx.userAgent,
+          metadata: { sessions_revoked: true },
         },
-      });
+        tx,
+      );
       return account;
     },
     { timeout: 15_000 },

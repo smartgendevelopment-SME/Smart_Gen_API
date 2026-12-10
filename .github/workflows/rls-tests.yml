@@ -1,4 +1,4 @@
-name: RLS, admin setup and dashboard tests (BE-09, BE-13, BE-14)
+name: RLS, admin setup, dashboard and audit tests (BE-09, BE-10, BE-13, BE-14)
 
 on:
   pull_request:
@@ -48,5 +48,5 @@ jobs:
       # After both: metric functions, rollup and notification triggers, trigram indexes.
       - name: Apply dashboard SQL
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f prisma/sql/dashboard.sql
-      - name: Permission matrix, policy coverage, API, admin setup and dashboard tests
+      - name: Permission matrix, policy coverage, API, admin setup, dashboard and audit log tests
         run: npm test

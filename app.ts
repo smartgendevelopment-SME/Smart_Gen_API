@@ -1,6 +1,7 @@
 import httpLoggerMiddleware from "@/middlewares/httpLogger.middleware";
 import { notFoundMiddleware } from "@/middlewares/notFound.middleware";
 import router from "@/routes/index";
+import { requestContextMiddleware, trustProxySetting } from "@/utils/requestContext";
 import compression from "compression";
 import cookieParser from "cookie-parser";
 import cors from "cors";
@@ -39,9 +40,9 @@ app.use(cors({
   credentials: true,
 }));
 app.use(compression({ threshold: 2048 }));
-if (process.env.NODE_ENV === "production") {
-  app.set("trust proxy", 1);
-}
+// BE-10: client IP from X-Forwarded-For, trusting only the configured proxy (TRUST_PROXY).
+app.set("trust proxy", trustProxySetting());
+app.use(requestContextMiddleware);
 
 
 app.use("/api", router);

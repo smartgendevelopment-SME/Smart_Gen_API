@@ -1,10 +1,10 @@
 import type { Prisma, UserRole } from "@prisma/client";
 import { prisma } from "@/db/prisma";
+import { auditLog } from "@/services/audit/auditLog.service";
 import { runAsSystem } from "@/db/rlsContext";
 import { logger } from "@/config/logger.config";
 import { RegistrationError } from "@/utils/registrationErrors";
 import { getAdminBranchIds } from "@/services/auth/branches.service";
-import { hashEmail } from "@/services/auth/loginAttempt.service";
 import { sendRegistrationResultEmail } from "@/services/email/email.service";
 
 type Actor = {
@@ -153,17 +153,22 @@ export async function approveRegistration(actorId: string, requestId: string, ro
       select: { id: true, email: true, fullName: true },
     });
 
-    // Audit is part of the transaction: no approval without an audit entry.
-    await tx.authAuditLog.create({
-      data: {
-        event: "REQUEST_APPROVED",
+    // Audit is part of the transaction: no approval without an audit entry. The role it grants
+    // is recorded here (not as a separate ROLE_CHANGED), so the event is logged exactly once.
+    await auditLog(
+      {
+        action: "REQUEST_APPROVED",
+        actorId: actor.id,
+        targetType: "registration_request",
+        targetId: request.id,
         userId: user.id,
         tenantId: request.tenantId,
-        actorId: actor.id,
-        emailHash: hashEmail((user.email ?? "").toLowerCase()),
-        reason: `request=${request.id};branch=${request.shopId};role=${role};requested_role=${request.role}`,
+        branchId: request.shopId,
+        email: user.email,
+        metadata: { role, requested_role: request.role },
       },
-    });
+      tx,
+    );
     return user;
   });
 
@@ -192,16 +197,21 @@ export async function rejectRegistration(actorId: string, requestId: string, rea
       select: { id: true, email: true, fullName: true },
     });
 
-    await tx.authAuditLog.create({
-      data: {
-        event: "REQUEST_REJECTED",
+    // The free-text rejection reason stays on the request; the audit row only records the decision.
+    await auditLog(
+      {
+        action: "REQUEST_REJECTED",
+        actorId: actor.id,
+        targetType: "registration_request",
+        targetId: request.id,
         userId: user.id,
         tenantId: request.tenantId,
-        actorId: actor.id,
-        emailHash: hashEmail((user.email ?? "").toLowerCase()),
-        reason: `request=${request.id};branch=${request.shopId};requested_role=${request.role}`,
+        branchId: request.shopId,
+        email: user.email,
+        metadata: { requested_role: request.role },
       },
-    });
+      tx,
+    );
     return user;
   });
 

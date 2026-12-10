@@ -34,6 +34,9 @@ enum AuthAuditEvent {
   REQUEST_REJECTED
   PASSWORD_RESET_REQUESTED
   PASSWORD_RESET_COMPLETED
+  ACCOUNT_CREATED
+  EMAIL_VERIFIED
+  ROLE_CHANGED
 }
 
 enum StaffRegistrationStatus {
@@ -772,23 +775,36 @@ model LoginAttempt {
   @@map("login_attempts")
 }
 
-/// Sign-in audit trail. Never stores passwords; email is stored only as an HMAC.
+/// BE-10 auth audit trail: one row per auth or registration event. Append-only (no UPDATE, DELETE
+/// or TRUNCATE for any role, enforced by trigger). Never stores passwords, tokens, codes or emails;
+/// an email is stored only as an HMAC. Written only through services/audit/auditLog.service.ts.
 model AuthAuditLog {
-  id        String         @id @default(cuid())
-  event     AuthAuditEvent
-  userId    String?        @map("user_id")
-  tenantId  String?        @map("tenant_id")
-  emailHash String         @map("email_hash")
-  ip        String?
-  userAgent String?        @map("user_agent")
-  reason    String?
-  /// Who performed the action, when it is not the user themselves (e.g. the approving admin)
-  actorId   String?        @map("actor_id")
-  createdAt DateTime       @default(now()) @map("created_at")
+  id         String         @id @default(cuid())
+  event      AuthAuditEvent
+  /// The account the event is about (also target_id when target_type = 'user')
+  userId     String?        @map("user_id")
+  tenantId   String?        @map("tenant_id")
+  /// Branch the event belongs to; admins read the log by branch
+  branchId   String?        @map("branch_id")
+  emailHash  String?        @map("email_hash")
+  ip         String?
+  userAgent  String?        @map("user_agent")
+  reason     String?
+  /// Who performed the action; null for anonymous events (failed sign-in, reset request)
+  actorId    String?        @map("actor_id")
+  /// What the action was done to: user | registration_request | onboarding_request
+  targetType String?        @map("target_type")
+  targetId   String?        @map("target_id")
+  /// Whitelisted keys only (see AUDIT_METADATA_KEYS)
+  metadata   Json           @default("{}")
+  createdAt  DateTime       @default(now()) @map("created_at")
 
   @@index([userId])
   @@index([emailHash])
   @@index([createdAt])
+  @@index([tenantId, createdAt])
+  @@index([branchId, createdAt])
+  @@index([tenantId, event, createdAt])
   @@map("auth_audit_logs")
 }
 

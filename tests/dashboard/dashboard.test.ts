@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import type { Server } from "http";
 import type { AddressInfo } from "net";
 import { Client } from "pg";
-import { addUser, insert, testDatabaseUrl } from "../rls/fixtures";
+import { addUser, insert, testDatabaseUrl, purgeAudit } from "../rls/fixtures";
 
 const CO = "rlsd_co";
 const B = { open: "rlsd_b_open", zero: "rlsd_b_zero", series: "rlsd_b_series", team: "rlsd_b_team", snap: "rlsd_b_snap" } as const;
@@ -55,7 +55,8 @@ let seq = 0;
 
 async function cleanupCompany() {
   await db.query(`DELETE FROM staff_registration_requests WHERE tenant_id = $1`, [CO]);
-  await db.query(`DELETE FROM admin_audit_logs WHERE company_id = $1`, [CO]);
+  await purgeAudit(db, `DELETE FROM admin_audit_logs WHERE company_id = $1`, [CO]);
+  await purgeAudit(db, `DELETE FROM auth_audit_logs WHERE tenant_id = $1`, [CO]);
   await db.query(`DELETE FROM "Tenant" WHERE id = $1`, [CO]);
   await db.query(`DELETE FROM daily_branch_metrics WHERE company_id = $1`, [CO]);
 }

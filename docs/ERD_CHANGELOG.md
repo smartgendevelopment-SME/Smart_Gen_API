@@ -7,6 +7,32 @@ and `rls/policies.sql`.
 
 ---
 
+## 2026-12-16 · BE-10 Audit log for auth events
+
+Migration: `prisma/migrations/20261216120000_auth_audit_log/migration.sql`. Databases built with
+`prisma db push` get the append-only triggers from `rls/policies.sql`.
+
+### Changed enums and tables
+
+| Object | Change | Notes |
+|---|---|---|
+| `AuthAuditEvent` | + `ACCOUNT_CREATED`, `EMAIL_VERIFIED`, `ROLE_CHANGED` | Full list: LOGIN_SUCCESS, LOGIN_FAILED, LOGIN_LOCKED, PASSWORD_RESET_REQUESTED, PASSWORD_RESET_COMPLETED, ACCOUNT_CREATED, EMAIL_VERIFIED, REGISTRATION_SUBMITTED, REQUEST_APPROVED, REQUEST_REJECTED, ROLE_CHANGED. |
+| `auth_audit_logs` (the ticket's audit_logs) | + target_type, target_id, branch_id, metadata jsonb (default `{}`); email_hash now nullable | target_type: user, registration_request or onboarding_request. metadata holds whitelisted keys only. Existing rows backfilled: target = user_id; branch = the registration request's branch, else the user's primary branch. |
+
+### Indexes
+
+auth_audit_logs (tenant_id, created_at), (branch_id, created_at), (tenant_id, event, created_at).
+
+### Security
+
+- Append-only: UPDATE, DELETE and TRUNCATE revoked from PUBLIC and app_user on `auth_audit_logs` and
+  `admin_audit_logs`, and triggers (`audit_append_only()`) refuse them for every role, the table owner
+  included. Only a superuser session with `session_replication_role = replica` can bypass them.
+- RLS read rule changed from "users of my branches" to the row's branch: the company owner reads the
+  whole company, a branch ADMIN the rows of their branches. Insert rule unchanged (only as yourself).
+
+---
+
 ## 2026-12-15 · BE-14 Admin dashboard data API
 
 Migration: `prisma/migrations/20261215120000_admin_dashboard/migration.sql`. Databases built with

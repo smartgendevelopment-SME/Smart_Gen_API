@@ -6,6 +6,7 @@
 import crypto from "crypto";
 import bcrypt from "bcrypt";
 import { Prisma, type UserRole } from "@prisma/client";
+import { auditLog } from "@/services/audit/auditLog.service";
 import { prisma } from "@/db/prisma";
 import { runAsSystem } from "@/db/rlsContext";
 import { logger } from "@/config/logger.config";
@@ -314,6 +315,19 @@ export async function acceptInvitation(input: AcceptInvitationInput) {
         if (invite.departmentId) {
           await tx.userDepartment.create({ data: { userId: fresh.id, departmentId: invite.departmentId, branchId: invite.shopId } });
         }
+        await auditLog(
+          {
+            action: "ACCOUNT_CREATED",
+            actorId: fresh.id,
+            targetType: "user",
+            targetId: fresh.id,
+            tenantId: invite.tenantId,
+            branchId: invite.shopId,
+            email,
+            metadata: { source: "invitation", role: invite.role, invitation_id: invite.id },
+          },
+          tx,
+        );
         await writeAdminAudit(tx, {
           companyId: invite.tenantId,
           actorId: null,

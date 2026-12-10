@@ -169,7 +169,7 @@ describe("registration requests and branch roles (BE-07 / BE-08 under RLS)", () 
 });
 
 describe("audit logs", () => {
-  test("written only as yourself, never updated or deleted, read by admins", async () => {
+  test("written only as yourself, never updated or deleted, read by admins by branch", async () => {
     await asUser(db, MGR_A, async () => {
       const forged = await attempt(db, `INSERT INTO auth_audit_logs (id, event, email_hash, tenant_id, actor_id) VALUES ('rlst_aal_f', 'REQUEST_APPROVED', 'h', $1, $2)`, [T1, ADMIN_A]);
       assert.equal("error" in forged && forged.error, "42501");
@@ -181,13 +181,25 @@ describe("audit logs", () => {
       assert.equal("error" in r && r.error, "42501");
     });
     await asUser(db, OWNER_T1.id, async () => {
-      assert.deepEqual(await ids(`SELECT id FROM auth_audit_logs WHERE id LIKE 'rlst%'`), ["rlst_aal_t1"]);
+      assert.deepEqual(await ids(`SELECT id FROM auth_audit_logs WHERE id LIKE 'rlst%'`), ["rlst_aal_t1", "rlst_aal_t1b"]);
       assert.deepEqual(await ids(`SELECT id FROM "AuditLog" WHERE id LIKE 'rlst%'`), ["rlst_AuditLog_t1"]);
-      assert.deepEqual(await attempt(db, `UPDATE auth_audit_logs SET reason = 'x' WHERE id = 'rlst_aal_t1'`), { rows: 0 });
-      assert.deepEqual(await attempt(db, `DELETE FROM auth_audit_logs WHERE id = 'rlst_aal_t1'`), { rows: 0 });
+      // BE-10 append-only: the privilege is revoked, so even the owner's request is refused outright.
+      for (const sql of [
+        `UPDATE auth_audit_logs SET reason = 'x' WHERE id = 'rlst_aal_t1'`,
+        `DELETE FROM auth_audit_logs WHERE id = 'rlst_aal_t1'`,
+        `TRUNCATE auth_audit_logs`,
+        `UPDATE admin_audit_logs SET action = 'x'`,
+        `DELETE FROM admin_audit_logs`,
+      ]) {
+        const r = await attempt(db, sql);
+        assert.equal("error" in r && r.error, "42501", sql);
+      }
     });
     await asUser(db, ADMIN_A, async () => {
-      assert.deepEqual(await ids(`SELECT id FROM auth_audit_logs WHERE id LIKE 'rlst%'`), ["rlst_aal_t1"], "events of users of their branch");
+      assert.deepEqual(await ids(`SELECT id FROM auth_audit_logs WHERE id LIKE 'rlst%'`), ["rlst_aal_t1"], "events of their branch only");
+    });
+    await asUser(db, TECH_A, async () => {
+      assert.deepEqual(await ids(`SELECT id FROM auth_audit_logs WHERE id LIKE 'rlst%'`), [], "non-admins read nothing");
     });
   });
 });

@@ -50,9 +50,9 @@
     "User":                        { "kind": "custom", "select": "own row; colleagues who share a branch; applicants to branches the user administers; super admin: whole company", "insert": "ADMIN of the new user's branch", "update": "own row (no role/branch/status change); ADMIN of the user's branch or of their request's branch", "delete": "ADMIN of the user's branch, never self" },
     "user_branch_roles":           { "kind": "custom", "select": "own rows; ADMIN of that branch", "insert": "ADMIN of that branch", "update": "ADMIN of that branch", "delete": "ADMIN of that branch" },
     "staff_registration_requests": { "kind": "custom", "select": "applicant; ADMIN of the requested branch", "insert": "applicant (own row)", "update": "ADMIN of the requested branch", "delete": "nobody" },
-    "auth_audit_logs":             { "kind": "custom", "select": "super admin (company); ADMIN for users of their branches", "insert": "only as yourself (actor_id or user_id = you), own company", "update": "nobody", "delete": "nobody" },
+    "auth_audit_logs":             { "kind": "custom", "select": "super admin (company); ADMIN for events of their branches (branch_id)", "insert": "only as yourself (actor_id or user_id = you), own company", "update": "nobody (privilege revoked + trigger)", "delete": "nobody (privilege revoked + trigger)" },
     "notifications":               { "kind": "custom", "select": "own notifications only (user_id = you)", "insert": "nobody (database event functions)", "update": "own notifications only (mark read)", "delete": "nobody" },
-    "admin_audit_logs":            { "kind": "custom", "select": "super admin (company); ADMIN for entries of their branches", "insert": "only as yourself (actor_id = you), own company", "update": "nobody", "delete": "nobody" },
+    "admin_audit_logs":            { "kind": "custom", "select": "super admin (company); ADMIN for entries of their branches", "insert": "only as yourself (actor_id = you), own company", "update": "nobody (privilege revoked + trigger)", "delete": "nobody (privilege revoked + trigger)" },
     "AuditLog":                    { "kind": "custom", "select": "ADMIN of the company", "insert": "LEADS, only as yourself (adminId = you)", "update": "nobody", "delete": "nobody" },
 
     "RefreshToken":           { "kind": "system" },

@@ -4,8 +4,7 @@ import { prisma } from "@/db/prisma";
 import { logger } from "@/config/logger.config";
 import { RegistrationError } from "@/utils/registrationErrors";
 import type { RegistrationRequestInput } from "@/validators/auth/registration.validator";
-import { logAuthEvent } from "@/services/auth/authAudit.service";
-import { hashEmail } from "@/services/auth/loginAttempt.service";
+import { auditLog } from "@/services/audit/auditLog.service";
 import { sendAdminNewRequestEmail } from "@/services/email/email.service";
 
 const ENDPOINT = "POST /register/request";
@@ -155,6 +154,23 @@ export async function submitRegistrationRequest(
       if (moved.count !== 1) throw new RegistrationError("REQUEST_EXISTS");
 
       const result = { request_id: request.id, status: "pending" as const, submitted_at: submittedAt.toISOString() };
+      // In the transaction: an idempotent replay returns before this, so one submission = one row.
+      await auditLog(
+        {
+          action: "REGISTRATION_SUBMITTED",
+          actorId: user.id,
+          targetType: "registration_request",
+          targetId: request.id,
+          userId: user.id,
+          tenantId: user.tenantId,
+          branchId: input.branch_id,
+          email: user.email,
+          ip: ctx.ip,
+          userAgent: ctx.userAgent,
+          metadata: { source: "staff_registration", requested_role: input.role, invitation_id: invitationId ?? null },
+        },
+        tx,
+      );
       await tx.idempotencyKey.create({
         data: { userId: user.id, endpoint: ENDPOINT, key: idempotencyKey, requestHash, statusCode: 201, responseBody: result },
       });
@@ -170,17 +186,7 @@ export async function submitRegistrationRequest(
     throw err;
   }
 
-  // 7. After commit: audit + notify. Neither may change the response.
-  await logAuthEvent({
-    event: "REGISTRATION_SUBMITTED",
-    emailHash: hashEmail((user.email ?? "").toLowerCase()),
-    userId: user.id,
-    tenantId: user.tenantId,
-    ip: ctx.ip,
-    userAgent: ctx.userAgent,
-    reason: `role=${input.role};request=${body.request_id}${invitationId ? `;invitation=${invitationId}` : ""}`,
-  });
-
+  // 7. After commit: notify. It may not change the response.
   setImmediate(() => {
     notifyBranchAdmins({
       tenantId: user.tenantId,

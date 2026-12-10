@@ -145,8 +145,8 @@ export async function cleanup(db: Client) {
   }
   await db.query(`DELETE FROM "AuditLog" WHERE "tenantId" IN ($1, $2)`, [T1, T2]);
   await db.query(`DELETE FROM "Appointment" WHERE "tenantId" IN ($1, $2)`, [T1, T2]);
-  await db.query(`DELETE FROM auth_audit_logs WHERE tenant_id IN ($1, $2)`, [T1, T2]);
-  await db.query(`DELETE FROM admin_audit_logs WHERE company_id IN ($1, $2)`, [T1, T2]);
+  await purgeAudit(db, `DELETE FROM auth_audit_logs WHERE tenant_id IN ($1, $2)`, [T1, T2]);
+  await purgeAudit(db, `DELETE FROM admin_audit_logs WHERE company_id IN ($1, $2)`, [T1, T2]);
   await db.query(`DELETE FROM invitations WHERE tenant_id IN ($1, $2)`, [T1, T2]);
   await db.query(`DELETE FROM user_branch_roles WHERE tenant_id IN ($1, $2)`, [T1, T2]);
   await db.query(`DELETE FROM staff_registration_requests WHERE tenant_id IN ($1, $2)`, [T1, T2]);
@@ -209,8 +209,25 @@ export async function seed(db: Client) {
   await insert(db, "Notification", { id: "rlst_Notification_t1wide", tenantId: T1, shopId: null, message: "company-wide" });
   await insert(db, "AuditLog", { id: "rlst_AuditLog_t1", tenantId: T1, adminId: OWNER_T1.id, flagName: "f", oldVal: false, newVal: true });
   await insert(db, "AuditLog", { id: "rlst_AuditLog_t2", tenantId: T2, adminId: OWNER_T2.id, flagName: "f", oldVal: false, newVal: true });
-  await insert(db, "auth_audit_logs", { id: "rlst_aal_t1", event: "LOGIN_SUCCESS", email_hash: "x", tenant_id: T1, user_id: userId("a", "TECHNICIAN") });
-  await insert(db, "auth_audit_logs", { id: "rlst_aal_t2", event: "LOGIN_SUCCESS", email_hash: "x", tenant_id: T2, user_id: userId("x", "TECHNICIAN") });
+  await insert(db, "auth_audit_logs", { id: "rlst_aal_t1", event: "LOGIN_SUCCESS", email_hash: "x", tenant_id: T1, user_id: userId("a", "TECHNICIAN"), branch_id: shopId("a") });
+  await insert(db, "auth_audit_logs", { id: "rlst_aal_t1b", event: "LOGIN_SUCCESS", email_hash: "x", tenant_id: T1, user_id: userId("b", "TECHNICIAN"), branch_id: shopId("b") });
+  await insert(db, "auth_audit_logs", { id: "rlst_aal_t2", event: "LOGIN_SUCCESS", email_hash: "x", tenant_id: T2, user_id: userId("x", "TECHNICIAN"), branch_id: shopId("x") });
+}
+
+/**
+ * Test cleanup for the append-only audit tables (BE-10): their triggers refuse DELETE, so test
+ * data is purged with triggers off (session_replication_role = replica, superuser only).
+ */
+export async function purgeAudit(db: Client, text: string, values: unknown[] = []) {
+  await db.query("BEGIN");
+  try {
+    await db.query("SET LOCAL session_replication_role = replica");
+    await db.query(text, values);
+    await db.query("COMMIT");
+  } catch (e) {
+    await db.query("ROLLBACK");
+    throw e;
+  }
 }
 
 /** Runs fn inside a transaction as `actor` under RLS (exactly what db/rlsPool.ts does), then rolls back. */

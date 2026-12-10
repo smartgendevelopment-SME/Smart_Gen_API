@@ -11,7 +11,7 @@ import type { Server } from "http";
 import type { AddressInfo } from "net";
 import { Client } from "pg";
 import sharp from "sharp";
-import { addUser, branchActor, cleanup, insert, OWNER_T1, OWNER_T2, seed, shopId, T1, T2, testDatabaseUrl, userId, type Actor } from "../rls/fixtures";
+import { addUser, branchActor, cleanup, insert, OWNER_T1, OWNER_T2, seed, shopId, T1, T2, testDatabaseUrl, userId, type Actor, purgeAudit } from "../rls/fixtures";
 
 const T3 = "rlsa_t3";
 const OWNER_T3: Actor = { id: "rlsa_u_t3_owner", label: "T3 owner", tenant: T3, branchRoles: {} };
@@ -27,7 +27,8 @@ let signAccessToken: typeof import("@/utils/jwt.util").signAccessToken;
 const mails: Array<{ to: string; html: string }> = [];
 
 async function cleanupT3() {
-  await db.query(`DELETE FROM admin_audit_logs WHERE company_id = $1`, [T3]);
+  await purgeAudit(db, `DELETE FROM admin_audit_logs WHERE company_id = $1`, [T3]);
+  await purgeAudit(db, `DELETE FROM auth_audit_logs WHERE tenant_id = $1`, [T3]);
   await db.query(`DELETE FROM invitations WHERE tenant_id = $1`, [T3]);
   await db.query(`DELETE FROM "Tenant" WHERE id = $1`, [T3]);
 }

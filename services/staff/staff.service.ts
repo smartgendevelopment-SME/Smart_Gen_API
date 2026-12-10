@@ -1,4 +1,5 @@
 import { env } from "@/config/env";
+import { auditLog, auditRoleChange } from "@/services/audit/auditLog.service";
 import { prisma } from "@/db/prisma";
 import type {
   RegisterStaffRequestDto,
@@ -198,18 +199,25 @@ export const createStaffMember = async (
   const passwordHash = await bcrypt.hash(data.password, BCRYPT_ROUNDS);
 
   try {
-    await prisma.user.create({
-      data: {
-        tenantId,
-        shopId,
-        email: data.email,
-        password: passwordHash,
-        role: data.role,
-        name: data.name,
-        fullName: data.name,
-        phone: data.phone?.trim() ? data.phone.trim() : null,
-        staffDisplayId,
-      } as any,
+    await prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          tenantId,
+          shopId,
+          email: data.email,
+          password: passwordHash,
+          role: data.role,
+          name: data.name,
+          fullName: data.name,
+          phone: data.phone?.trim() ? data.phone.trim() : null,
+          staffDisplayId,
+        } as any,
+        select: { id: true, role: true },
+      });
+      await auditLog(
+        { action: "ACCOUNT_CREATED", targetType: "user", targetId: user.id, tenantId, branchId: shopId, email: data.email, metadata: { source: "admin_staff_api", role: user.role } },
+        tx,
+      );
     });
   } catch (error: any) {
     if (error.code === "P2002") {
@@ -259,9 +267,14 @@ export const updateStaffMember = async (
   if (passwordHash !== undefined) updateData.password = passwordHash;
 
   try {
-    await prisma.user.update({
-      where: { id: targetId },
-      data: updateData as any,
+    await prisma.$transaction(async (tx) => {
+      const before = await tx.user.findUnique({ where: { id: targetId }, select: { role: true, shopId: true } });
+      const after = await tx.user.update({
+        where: { id: targetId },
+        data: updateData as any,
+        select: { id: true, email: true, role: true, shopId: true },
+      });
+      await auditRoleChange(tx, { userId: after.id, tenantId, email: after.email, before, after, source: "admin_staff_api" });
     });
   } catch (error: any) {
     if (error.code === "P2002") {
@@ -386,7 +399,8 @@ export const registerStaffService = async (
 
     const hashedPassword = await bcrypt.hash(payload.password, BCRYPT_ROUNDS);
 
-    const user = await prisma.user.create({
+    const user = await prisma.$transaction(async (tx) => {
+     const created = await tx.user.create({
       data: {
         fullName: payload.full_name,
         name: payload.full_name,
@@ -409,6 +423,12 @@ export const registerStaffService = async (
         isActive: true,
         createdAt: true,
       },
+     });
+     await auditLog(
+       { action: "ACCOUNT_CREATED", actorId: created.id, targetType: "user", targetId: created.id, tenantId: created.tenantId, branchId: created.shopId, email: created.email, metadata: { source: "staff_self_register", role: created.role } },
+       tx,
+     );
+     return created;
     });
 
     const accessToken = signAccessToken({

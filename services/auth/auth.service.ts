@@ -1,6 +1,7 @@
 import { env } from "@/config/env";
 import { seedDefaultDepartments } from "@/services/admin/department.service";
 import { prisma } from "@/db/prisma";
+import { auditLog } from "@/services/audit/auditLog.service";
 import { randomToken, sha256Base64Url } from "@/utils/crypto.util";
 import { signAccessToken, signRefreshToken, verifyRefreshToken } from "@/utils/jwt.util";
 import bcrypt from "bcrypt";
@@ -110,23 +111,23 @@ export async function loginUser(email: string, password: string) {
     },
   });
 
+  const audit = { email, actorId: null, metadata: { source: "legacy_login" } };
   if (!user) {
-    console.log(`[AuthService] LOGIN FAILED: User not found for email: ${email}`);
+    await auditLog({ ...audit, action: "LOGIN_FAILED", reason: "unknown_email" });
     throw { status: 401, message: "Invalid credentials" };
   }
 
+  const target = { targetType: "user" as const, targetId: user.id, tenantId: user.tenantId, branchId: user.shopId };
   if (!user.isActive) {
-    console.log(`[AuthService] LOGIN FAILED: User is inactive: ${email}`);
+    await auditLog({ ...audit, ...target, action: "LOGIN_FAILED", reason: "inactive" });
     throw { status: 401, message: "Invalid credentials" };
   }
 
   const ok = await verifyPassword(password, user.password);
   if (!ok) {
-    console.log(`[AuthService] LOGIN FAILED: Password mismatch for user: ${email}`);
+    await auditLog({ ...audit, ...target, action: "LOGIN_FAILED", reason: "bad_password" });
     throw { status: 401, message: "Invalid credentials" };
   }
-
-  console.log(`[AuthService] LOGIN SUCCESS: ${email} (Role: ${user.role})`);
 
   const tokens = await createTokensForUser({
     id: user.id,
@@ -135,6 +136,8 @@ export async function loginUser(email: string, password: string) {
     tenantId: user.tenantId,
     shopId: user.shopId,
   });
+
+  await auditLog({ ...audit, ...target, actorId: user.id, action: "LOGIN_SUCCESS" });
 
   return {
     user: {
@@ -324,15 +327,22 @@ export async function createInitialAdminUser(email: string, password: string, te
 
   const passwordHash = await hashPassword(password);
   const fallbackFullName = email.split("@")[0] || tenantName;
-  const user = await prisma.user.create({
-    data: {
-      email,
-      fullName: fallbackFullName,
-      password: passwordHash,
-      role: "ADMIN",
-      tenantId: tenant.id,
-    },
-    select: { id: true, email: true, role: true, tenantId: true, shopId: true, createdAt: true },
+  const user = await prisma.$transaction(async (tx) => {
+    const created = await tx.user.create({
+      data: {
+        email,
+        fullName: fallbackFullName,
+        password: passwordHash,
+        role: "ADMIN",
+        tenantId: tenant.id,
+      },
+      select: { id: true, email: true, role: true, tenantId: true, shopId: true, createdAt: true },
+    });
+    await auditLog(
+      { action: "ACCOUNT_CREATED", actorId: created.id, targetType: "user", targetId: created.id, tenantId: tenant.id, email, metadata: { source: "init_admin", role: "ADMIN" } },
+      tx,
+    );
+    return created;
   });
 
   return user;

@@ -235,6 +235,12 @@ CREATE POLICY "rls_admin_audit_logs_select" ON admin_audit_logs FOR SELECT TO ${
 CREATE POLICY "rls_admin_audit_logs_insert" ON admin_audit_logs FOR INSERT TO ${R}
   WITH CHECK (company_id = ${TENANT} AND actor_id = ${USER});
 
+-- notifications (custom, BE-14 per-user in-app notifications): only your own; written by event functions
+CREATE POLICY "rls_notifications_select" ON notifications FOR SELECT TO ${R}
+  USING (user_id = ${USER});
+CREATE POLICY "rls_notifications_update" ON notifications FOR UPDATE TO ${R}
+  USING (user_id = ${USER}) WITH CHECK (user_id = ${USER});
+
 -- AuditLog (custom, feature-flag changes): append-only; written by LEADS as themselves; read by ADMIN
 CREATE POLICY "rls_AuditLog_select" ON "AuditLog" FOR SELECT TO ${R}
   USING ("tenantId" = ${TENANT} AND cardinality(${ADMIN}) > 0);

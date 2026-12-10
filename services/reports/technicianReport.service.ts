@@ -9,7 +9,7 @@ import { getPeriodDateRange } from "@/utils/reportPeriod";
 
 type UserRoleValue = "ADMIN" | "MANAGER" | "TECHNICIAN" | "CUSTOMER" | "FRONT_DESK";
 
-const ACTIVE_REPAIR_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "READY_TO_TAKE"] as const;
+const ACTIVE_REPAIR_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "AWAITING_PARTS", "READY_TO_TAKE"] as const;
 
 function roleDisplay(role: UserRoleValue): string {
   switch (role) {

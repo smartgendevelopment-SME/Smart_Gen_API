@@ -1,6 +1,5 @@
 import { prisma } from "@/db/prisma";
 import { runAsSystem } from "@/db/rlsContext";
-import { getAdminBranchIds } from "@/services/auth/branches.service";
 import { AdminError } from "@/utils/adminErrors";
 
 export type AdminActor = {
@@ -13,6 +12,8 @@ export type AdminActor = {
   isSuperAdmin: boolean;
   /** "all" for the company owner, else the branches where the user is ADMIN. */
   adminOf: "all" | string[];
+  /** Every branch of the company, oldest first (BE-14 dashboard scope). */
+  companyBranchIds: string[];
 };
 
 /**
@@ -20,16 +21,35 @@ export type AdminActor = {
  * checks decide between 403 and 404. Must be an active, approved user who is an admin somewhere.
  */
 export async function loadAdmin(userId: string): Promise<AdminActor> {
-  const user = await runAsSystem(() =>
-    prisma.user.findUnique({
-      where: { id: userId },
-      select: { id: true, fullName: true, email: true, role: true, tenantId: true, shopId: true, isSuperAdmin: true, status: true, isActive: true },
-    }),
+  // One round trip (BE-14 load test: these lookups ran on every dashboard request and queued for
+  // connections). Same rule as getAdminBranchIds: ADMIN rows in user_branch_roles of the user's own
+  // company, plus the primary branch when User.role is ADMIN; the owner administers everything.
+  const [row] = await runAsSystem(() =>
+    prisma.$queryRaw<
+      Array<{
+        id: string; fullName: string; email: string | null; role: string; tenantId: string; shopId: string | null;
+        isSuperAdmin: boolean; status: string; isActive: boolean; adminRoles: string[]; companyBranchIds: string[];
+      }>
+    >`
+      SELECT u.id, u."fullName", u.email, u.role::text AS role, u."tenantId", u."shopId", u."isSuperAdmin",
+             u.status::text AS status, u."isActive",
+             ARRAY(SELECT b.shop_id FROM user_branch_roles b
+                    WHERE b.user_id = u.id AND b.tenant_id = u."tenantId" AND b.role::text = 'ADMIN') AS "adminRoles",
+             ARRAY(SELECT s.id FROM "Shop" s WHERE s."tenantId" = u."tenantId" ORDER BY s."createdAt", s.id) AS "companyBranchIds"
+        FROM "User" u
+       WHERE u.id = ${userId}`,
   );
-  if (!user || user.status !== "APPROVED" || !user.isActive) throw new AdminError("NOT_BRANCH_ADMIN");
-  const adminOf = await runAsSystem(() => getAdminBranchIds(user));
+  if (!row || row.status !== "APPROVED" || !row.isActive) throw new AdminError("NOT_BRANCH_ADMIN");
+  const { adminRoles, companyBranchIds, ...user } = row;
+  let adminOf: "all" | string[];
+  if (user.isSuperAdmin) adminOf = "all";
+  else {
+    const ids = new Set(adminRoles);
+    if (user.role === "ADMIN" && user.shopId) ids.add(user.shopId);
+    adminOf = [...ids];
+  }
   if (adminOf !== "all" && adminOf.length === 0) throw new AdminError("NOT_BRANCH_ADMIN");
-  return { ...user, adminOf };
+  return { ...user, adminOf, companyBranchIds };
 }
 
 /** Company-level configuration (setup, company profile, settings, departments, new branches): owner only. */

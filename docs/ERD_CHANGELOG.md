@@ -7,6 +7,51 @@ and `rls/policies.sql`.
 
 ---
 
+## 2026-12-15 · BE-14 Admin dashboard data API
+
+Migration: `prisma/migrations/20261215120000_admin_dashboard/migration.sql`. Databases built with
+`prisma db push` also need `prisma/sql/dashboard.sql` (after `rls/policies.sql` and
+`prisma/sql/extra-constraints.sql`). Metric definitions: `docs/DATA_DICTIONARY.md`.
+
+### Changed enums and tables
+
+| Object | Change | Notes |
+|---|---|---|
+| `RepairStatus` | + `AWAITING_PARTS`, `CANCELLED` | Open = NOT_STARTED, IN_PROGRESS, AWAITING_PARTS, READY_TO_TAKE. Completed (handed over) = DELIVERED, PAID. |
+| `Repair` (job) | + completed_at, cancelled_at, rework_of_job_id → Repair (SET NULL) | Set by trigger `trg_repair_lifecycle`, never by the API. Existing DELIVERED/PAID jobs are backfilled with completed_at = updatedAt. |
+| `Repair` (existing columns) | none | The ticket's names map to existing columns: due_at = `estimatedCompletionDate`, assigned_technician_id = `technicianId`, quoted_price / actual_price = `estimatedCost` / `finalCost` (not used by any metric; revenue comes from payments). |
+| `business_settings` | + rework_window_days int default 30 | N in the rework rule; changeable per company without a deploy. |
+
+### New tables
+
+| Table | Columns | Keys and rules |
+|---|---|---|
+| `notifications` | id, user_id → User (cascade), tenant_id, branch_id, type, title, body, entity_type, entity_id, dedupe_key, read_at, created_at | unique (user_id, dedupe_key); indexes (user_id, read_at), (user_id, created_at). RLS: a user reads and marks only their own rows; rows are inserted only by SECURITY DEFINER functions. |
+| `daily_branch_metrics` | id, company_id, branch_id, department (text: repair / inventory), day date, jobs_created, jobs_completed, revenue numeric(14,2), rework_count, overdue, refreshed_at | unique (branch_id, department, day); index (company_id, day). No foreign keys (rollup). The ticket's department_id is the department key, since departments are per company. RLS: branch kind, read by admins only, written only by the rollup functions. |
+
+### Indexes
+
+Repair (shopId, status), (completed_at), (technicianId, completed_at), (estimatedCompletionDate),
+(rework_of_job_id), (deviceId, completed_at), (shopId, createdAt); Payment (shopId, paymentDate);
+RepairTimelineEvent (createdAt); pg_trgm GIN on Repair.reference, PartsInventory.partName,
+PartsInventory.partNumber and User.fullName.
+
+### Functions and triggers
+
+- Time: `utc_now()`, `company_tz(company)`, `local_day(ts, tz)`, `day_start_utc(day, tz)`.
+- Metrics (SECURITY INVOKER, so RLS applies): `metric_open_jobs`, `metric_overdue_jobs`,
+  `metric_completed_jobs`, `metric_revenue`, `metric_avg_turnaround_hours`,
+  `metric_repair_snapshot`, `metric_inventory_snapshot`, `metric_team_performance`. The Reports
+  revenue endpoint uses `metric_revenue` too.
+- Lifecycle: `trg_repair_lifecycle` sets completed_at / cancelled_at and links reworks.
+- Rollup: `refresh_daily_branch_metrics(branch, day)`, `refresh_daily_branch_metrics_all(days)`,
+  `rebuild_daily_branch_metrics()`; triggers on Repair and Payment refresh the affected day.
+- Notifications: `notify_branch`, `branch_recipients`, `notify_overdue_jobs()`, triggers
+  `trg_stock_notify` (PartsInventory) and `trg_registration_notify` (staff_registration_requests).
+- RLS: 115 policies in total; no table without RLS.
+
+---
+
 ## 2026-12-14 · BE-13 Admin setup and company configuration
 
 Migration: `prisma/migrations/20261214120000_admin_setup_company_config/migration.sql`

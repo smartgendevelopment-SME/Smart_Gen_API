@@ -8,7 +8,7 @@ import { assertBranchAdmin, type AdminActor } from "@/services/admin/adminAccess
 import type { CreateBranchInput, UpdateBranchInput } from "@/validators/admin/setup.validator";
 
 /** Repair statuses that count as an open job (the device is still with the shop). */
-export const OPEN_JOB_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "READY_TO_TAKE"] as const;
+export const OPEN_JOB_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "AWAITING_PARTS", "READY_TO_TAKE"] as const;
 
 const BRANCH_SELECT = { id: true, tenantId: true, name: true, code: true, invoiceCode: true, address: true, phone: true, isActive: true, updatedAt: true } as const;
 type BranchRow = Prisma.ShopGetPayload<{ select: typeof BRANCH_SELECT }>;

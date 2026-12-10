@@ -80,6 +80,7 @@ export function rowFor(table: string, id: string, b: BranchKey, actorId = userId
     case "RepairPartsUsed":
       return { id, repairId: rowId("Repair", b), partId: rowId("PartsInventory", b), quantityUsed: 1, unitPrice: 1, totalPrice: 1, addedByUserId: userId(b, "ADMIN") };
     case "PurchaseOrderItem": return { id, purchaseOrderId: rowId("PurchaseOrder", b), partName: id, quantity: 1, unitCost: 1, totalCost: 1 };
+    case "daily_branch_metrics": return { id, company_id: tenantId, branch_id: shop, department: "repair", day: "2026-01-01" };
     // (user, department, branch) is unique: the seeded row uses the technician, inserts under test the front desk.
     case "user_departments": return { id, user_id: userId(b, id === rowId(table, b) ? "TECHNICIAN" : "FRONT_DESK"), department_id: companyRowId("departments", tenantId), branch_id: shop };
     default:
@@ -114,6 +115,7 @@ export const FIXTURE_TABLES = [
   "Customer", "Device", "Repair", "Payment", "PartsInventory", "Supplier", "PurchaseOrder", "PurchaseOrderAudit",
   "Appointment", "Task", "StaffRole", "Notification", "ShopSettings", "invitations",
   "CustomerNote", "RepairNote", "RepairTimelineEvent", "Photo", "RepairPartsUsed", "PurchaseOrderItem", "user_departments",
+  "daily_branch_metrics",
 ];
 
 export function insertSql(table: string, row: Row): { text: string; values: unknown[] } {
@@ -149,6 +151,8 @@ export async function cleanup(db: Client) {
   await db.query(`DELETE FROM user_branch_roles WHERE tenant_id IN ($1, $2)`, [T1, T2]);
   await db.query(`DELETE FROM staff_registration_requests WHERE tenant_id IN ($1, $2)`, [T1, T2]);
   await db.query(`DELETE FROM "Tenant" WHERE id IN ($1, $2)`, [T1, T2]);
+  // BE-14: deleting jobs/payments refreshes the rollup (no foreign key to cascade through).
+  await db.query(`DELETE FROM daily_branch_metrics WHERE company_id IN ($1, $2)`, [T1, T2]);
 }
 
 const PASSWORD = "$2b$12$rlstrlstrlstrlstrlstrOq1nYpZ8vZQwz4x9mYV3Nk3JbK5QmQ2e"; // not a usable hash

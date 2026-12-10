@@ -27,6 +27,8 @@ export const ADMIN_ERRORS = {
   INVITE_NOT_FOUND: { status: 404, message: "Invitation not found" },
   INVITE_INVALID: { status: 410, message: "This invitation link is invalid, expired or already used" },
   INVITE_LIMIT_REACHED: { status: 429, message: "Daily invitation limit reached (50 per company)" },
+  NOTIFICATION_NOT_FOUND: { status: 404, message: "Notification not found" },
+  RATE_LIMITED: { status: 429, message: "Too many requests, try again in a minute" },
 } as const;
 
 export type AdminErrorCode = keyof typeof ADMIN_ERRORS;

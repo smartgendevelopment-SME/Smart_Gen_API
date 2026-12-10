@@ -53,6 +53,10 @@ enum RepairStatus {
   READY_TO_TAKE
   DELIVERED
   PAID
+  /// BE-14: waiting for parts (open job)
+  AWAITING_PARTS
+  /// BE-14: cancelled (final, never counted as completed)
+  CANCELLED
 }
 
 enum SubscriptionPlan {
@@ -98,8 +102,8 @@ enum DeviceStatus {
 }
 
 model Tenant {
-  id        String   @id @default(cuid())
-  name      String
+  id               String    @id @default(cuid())
+  name             String
   /// BE-13 company profile
   address          String?
   phone            String?
@@ -110,8 +114,8 @@ model Tenant {
   logoPath         String?
   /// Set when the admin hides the Welcome/Setup screen
   setupDismissedAt DateTime?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 
   shops            Shop[]
   users            User[]
@@ -121,50 +125,50 @@ model Tenant {
 }
 
 model Shop {
-  id                    String              @id @default(cuid())
-  shopCode              String              @unique
-  tenantId              String
-  name                  String
-  businessRegistration  String?
-  address               String?
-  city                  String?
-  country               String?
-  postalCode            String?
-  phone                 String?
-  email                 String?
-  website               String?
-  logoUrl               String?
-  taxNumber             String?
-  brn                   String?
-  branches              String?
-  repairTypes           String[]
-  plan                  String?
-  subscriptionPlan      SubscriptionPlan?   @default(SINGLE)
-  subscriptionStatus    SubscriptionStatus? @default(SUSPENDED)
-  subscriptionStartDate DateTime?
-  subscriptionEndDate   DateTime?
-  isActive              Boolean             @default(true)
-  acceptsStaffRegistrations Boolean         @default(true)
+  id                        String              @id @default(cuid())
+  shopCode                  String              @unique
+  tenantId                  String
+  name                      String
+  businessRegistration      String?
+  address                   String?
+  city                      String?
+  country                   String?
+  postalCode                String?
+  phone                     String?
+  email                     String?
+  website                   String?
+  logoUrl                   String?
+  taxNumber                 String?
+  brn                       String?
+  branches                  String?
+  repairTypes               String[]
+  plan                      String?
+  subscriptionPlan          SubscriptionPlan?   @default(SINGLE)
+  subscriptionStatus        SubscriptionStatus? @default(SUSPENDED)
+  subscriptionStartDate     DateTime?
+  subscriptionEndDate       DateTime?
+  isActive                  Boolean             @default(true)
+  acceptsStaffRegistrations Boolean             @default(true)
   /// BE-13 branch code, unique per company (e.g. KDY)
-  code                  String?
+  code                      String?
   /// BE-13 code used in invoice numbers, unique per company
-  invoiceCode           String?
-  createdAt             DateTime            @default(now())
-  updatedAt             DateTime            @updatedAt
+  invoiceCode               String?
+  createdAt                 DateTime            @default(now())
+  updatedAt                 DateTime            @updatedAt
 
-  tenant         Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  users          User[]
-  customers      Customer[]
-  devices        Device[]
-  repairs        Repair[]
-  payments       Payment[]
-  partsInventory PartsInventory[]
-  suppliers      Supplier[]
-  purchaseOrders PurchaseOrder[]
-  settings       ShopSettings?
-  appointments   Appointment[]
-  tasks          Task[]
-  staffRoles     StaffRole[]
+  tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  users           User[]
+  customers       Customer[]
+  devices         Device[]
+  repairs         Repair[]
+  payments        Payment[]
+  partsInventory  PartsInventory[]
+  suppliers       Supplier[]
+  purchaseOrders  PurchaseOrder[]
+  settings        ShopSettings?
+  appointments    Appointment[]
+  tasks           Task[]
+  staffRoles      StaffRole[]
   userDepartments UserDepartment[]
 
   @@unique([tenantId, code])
@@ -173,34 +177,34 @@ model Shop {
 }
 
 model User {
-  id              String   @id @default(cuid())
-  tenantId        String
-  shopId          String?
-  fullName        String
-  name            String?
-  staffDisplayId  String?
-  email           String?  @unique
-  phone           String?  @unique
-  password        String
-  role            UserRole @default(TECHNICIAN)
-  specialties     String[] @default([])
-  isActive        Boolean  @default(true)
-  isEmailVerified Boolean  @default(false)
+  id                 String     @id @default(cuid())
+  tenantId           String
+  shopId             String?
+  fullName           String
+  name               String?
+  staffDisplayId     String?
+  email              String?    @unique
+  phone              String?    @unique
+  password           String
+  role               UserRole   @default(TECHNICIAN)
+  specialties        String[]   @default([])
+  isActive           Boolean    @default(true)
+  isEmailVerified    Boolean    @default(false)
   /// Account lifecycle used by sign-in. Kept in sync with isActive.
-  status          UserStatus @default(APPROVED)
+  status             UserStatus @default(APPROVED)
   /// Company owner: can manage every branch of the tenant. Other ADMINs are scoped by user_branch_roles.
-  isSuperAdmin    Boolean    @default(false)
+  isSuperAdmin       Boolean    @default(false)
   /// Access tokens issued before this time are rejected (set on password reset: "sign out everywhere").
   sessionsValidAfter DateTime?
-  twoFactorEnabled Boolean @default(false)
-  twoFactorSecret  String?
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
+  twoFactorEnabled   Boolean    @default(false)
+  twoFactorSecret    String?
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
 
   tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   shop                    Shop?                    @relation(fields: [shopId], references: [id], onDelete: SetNull)
-  assignedTasks     Task[]   @relation("AssignedTasks")
-  createdTasks      Task[]   @relation("CreatedTasks")
+  assignedTasks           Task[]                   @relation("AssignedTasks")
+  createdTasks            Task[]                   @relation("CreatedTasks")
   repairs                 Repair[]
   refreshTokens           RefreshToken[]
   emailVerificationTokens EmailVerificationToken[]
@@ -208,16 +212,16 @@ model User {
   emailLogs               EmailLog[]
   passwordHistory         PasswordHistory[]
   repairPartsUsed         RepairPartsUsed[]
-  appointments            Appointment[] @relation("TechnicianAppointments")
+  appointments            Appointment[]            @relation("TechnicianAppointments")
   repairNotes             RepairNote[]
   customerNotes           CustomerNote[]
   poAudits                PurchaseOrderAudit[]
   departments             UserDepartment[]
+  userNotifications       UserNotification[]
 
   @@index([tenantId])
   @@index([shopId])
 }
-
 
 model PasswordResetToken {
   id        String    @id @default(cuid())
@@ -235,16 +239,16 @@ model PasswordResetToken {
 }
 
 model RefreshToken {
-  id        String    @id
-  userId    String
-  tenantId  String
-  shopId    String?
-  tokenHash String
-  expiresAt DateTime
-  revokedAt DateTime?
+  id                String    @id
+  userId            String
+  tenantId          String
+  shopId            String?
+  tokenHash         String
+  expiresAt         DateTime
+  revokedAt         DateTime?
   /// Hard end of the session (set by /auth/sign-in). Rotation never extends past it. Null = legacy sliding expiry.
   absoluteExpiresAt DateTime?
-  createdAt DateTime  @default(now())
+  createdAt         DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -263,12 +267,12 @@ model Customer {
   address       String?
   customerType  CustomerType @default(INDIVIDUAL)
   loyaltyPoints Int          @default(0)
-  tier          String   @default("Bronze")
-  tags          String[] @default([])
-  preferences   Json?    @default("{\"preferredContact\": \"Phone\", \"notifications\": {\"email\": true, \"sms\": true, \"push\": true}, \"language\": \"English\"}")
+  tier          String       @default("Bronze")
+  tags          String[]     @default([])
+  preferences   Json?        @default("{\"preferredContact\": \"Phone\", \"notifications\": {\"email\": true, \"sms\": true, \"push\": true}, \"language\": \"English\"}")
 
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   shop         Shop           @relation(fields: [shopId], references: [id], onDelete: Cascade)
   devices      Device[]
@@ -294,9 +298,8 @@ model CustomerNote {
   @@index([customerId])
 }
 
-
 model Device {
-  id         String   @id @default(cuid())
+  id         String       @id @default(cuid())
   tenantId   String
   shopId     String
   customerId String
@@ -307,17 +310,17 @@ model Device {
   serialNo   String?
   price      Int?
   status     DeviceStatus @default(ACTIVE)
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
 
   customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
   shop     Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
   repairs  Repair[]
 
+  @@unique([shopId, imei])
   @@index([tenantId])
   @@index([shopId])
   @@index([customerId])
-  @@unique([shopId, imei])
 }
 
 model Repair {
@@ -334,14 +337,24 @@ model Repair {
   finalCost               Int?
   technicianId            String?
   priority                Priority     @default(MEDIUM)
+  /// BE-14 due date (due_at in the metric definitions)
   estimatedCompletionDate DateTime?
   createdAt               DateTime     @default(now())
   updatedAt               DateTime     @updatedAt
+  /// BE-14: set by a database trigger when the job becomes DELIVERED/PAID, cleared when it reopens
+  completedAt             DateTime?    @map("completed_at")
+  /// BE-14: set by a database trigger when the job becomes CANCELLED
+  cancelledAt             DateTime?    @map("cancelled_at")
+  /// BE-14: the earlier job this one reworks (same device within the rework window; linked by a trigger)
+  reworkOfJobId           String?      @map("rework_of_job_id")
 
-  customer        Customer          @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  device          Device            @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-  shop            Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  technician      User?             @relation(fields: [technicianId], references: [id], onDelete: SetNull)
+  reworkOf Repair?  @relation("Rework", fields: [reworkOfJobId], references: [id], onDelete: SetNull)
+  reworks  Repair[] @relation("Rework")
+
+  customer        Customer              @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  device          Device                @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  shop            Shop                  @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  technician      User?                 @relation(fields: [technicianId], references: [id], onDelete: SetNull)
   photos          Photo[]
   notifications   Notification[]
   payments        Payment[]
@@ -349,12 +362,19 @@ model Repair {
   appointment     Appointment?
   notes           RepairNote[]
   timeline        RepairTimelineEvent[]
-  tasks             Task[]
+  tasks           Task[]
+
   @@index([tenantId])
   @@index([shopId])
   @@index([deviceId])
   @@index([customerId])
   @@index([technicianId])
+  @@index([shopId, status])
+  @@index([completedAt])
+  @@index([technicianId, completedAt])
+  @@index([estimatedCompletionDate])
+  @@index([reworkOfJobId])
+  @@index([deviceId, completedAt])
 }
 
 enum Priority {
@@ -380,7 +400,7 @@ model RepairNote {
 model RepairTimelineEvent {
   id          String   @id @default(cuid())
   repairId    String
-  type        String   // CREATED, STATUS_CHANGE, NOTE_ADDED, etc.
+  type        String // CREATED, STATUS_CHANGE, NOTE_ADDED, etc.
   description String
   userId      String?
   createdAt   DateTime @default(now())
@@ -388,6 +408,7 @@ model RepairTimelineEvent {
   repair Repair @relation(fields: [repairId], references: [id], onDelete: Cascade)
 
   @@index([repairId])
+  @@index([createdAt])
 }
 
 model Photo {
@@ -405,21 +426,21 @@ model Photo {
 }
 
 model Notification {
-  id          String    @id @default(cuid())
-  tenantId    String
-  shopId      String?   // Added for shop-specific in-app alerts
-  repairId    String?
-  channel     String    @default("IN_APP") // Default to in-app
-  to          String?   // Optional for in-app
-  title       String?   // For in-app alerts
-  message     String
-  type        String?   // REPAIR, INVENTORY, etc.
-  isRead      Boolean   @default(false)
-  isCleared   Boolean   @default(false)
-  status      String    @default("PENDING")
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime? @updatedAt
-  sentAt      DateTime?
+  id        String    @id @default(cuid())
+  tenantId  String
+  shopId    String? // Added for shop-specific in-app alerts
+  repairId  String?
+  channel   String    @default("IN_APP") // Default to in-app
+  to        String? // Optional for in-app
+  title     String? // For in-app alerts
+  message   String
+  type      String? // REPAIR, INVENTORY, etc.
+  isRead    Boolean   @default(false)
+  isCleared Boolean   @default(false)
+  status    String    @default("PENDING")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+  sentAt    DateTime?
 
   repair Repair? @relation(fields: [repairId], references: [id], onDelete: SetNull)
 
@@ -486,6 +507,7 @@ model Payment {
   @@index([repairId])
   @@index([customerId])
   @@index([paymentDate])
+  @@index([shopId, paymentDate])
 }
 
 model PartsInventory {
@@ -506,10 +528,10 @@ model PartsInventory {
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
-  shop            Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  shop            Shop                @relation(fields: [shopId], references: [id], onDelete: Cascade)
   repairPartsUsed RepairPartsUsed[]
   supplierId      String?
-  supplier        Supplier?         @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  supplier        Supplier?           @relation(fields: [supplierId], references: [id], onDelete: SetNull)
   poItems         PurchaseOrderItem[]
 
   @@index([tenantId])
@@ -533,32 +555,32 @@ model Supplier {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  shop            Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  purchaseOrders  PurchaseOrder[]
-  inventoryItems  PartsInventory[]
+  shop           Shop             @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  purchaseOrders PurchaseOrder[]
+  inventoryItems PartsInventory[]
 
   @@index([tenantId])
   @@index([shopId])
 }
 
 model PurchaseOrder {
-  id               String   @id @default(cuid())
+  id               String    @id @default(cuid())
   tenantId         String
   shopId           String
   supplierId       String
-  orderNumber      String   @unique
-  status           String   @default("DRAFT") // DRAFT, SENT, RECEIVED, CANCELLED
-  totalAmount      Decimal  @db.Decimal(10, 2)
+  orderNumber      String    @unique
+  status           String    @default("DRAFT") // DRAFT, SENT, RECEIVED, CANCELLED
+  totalAmount      Decimal   @db.Decimal(10, 2)
   notes            String?
   expectedDelivery DateTime?
   receivedAt       DateTime?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 
-  shop            Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  supplier        Supplier          @relation(fields: [supplierId], references: [id], onDelete: Restrict)
-  items           PurchaseOrderItem[]
-  auditLogs       PurchaseOrderAudit[]
+  shop      Shop                 @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  supplier  Supplier             @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  items     PurchaseOrderItem[]
+  auditLogs PurchaseOrderAudit[]
 
   @@index([tenantId])
   @@index([shopId])
@@ -576,25 +598,25 @@ model PurchaseOrderAudit {
   notes           String?
   createdAt       DateTime @default(now())
 
-  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
-  admin           User          @relation(fields: [adminId], references: [id])
+  purchaseOrder PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  admin         User          @relation(fields: [adminId], references: [id])
 
   @@index([purchaseOrderId])
   @@index([shopId])
 }
 
 model PurchaseOrderItem {
-  id              String   @id @default(cuid())
+  id              String  @id @default(cuid())
   purchaseOrderId String
   partId          String?
   partName        String
   sku             String?
   quantity        Int
-  unitCost        Decimal  @db.Decimal(10, 2)
-  totalCost       Decimal  @db.Decimal(10, 2)
+  unitCost        Decimal @db.Decimal(10, 2)
+  totalCost       Decimal @db.Decimal(10, 2)
 
-  purchaseOrder   PurchaseOrder   @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
-  part            PartsInventory? @relation(fields: [partId], references: [id], onDelete: SetNull)
+  purchaseOrder PurchaseOrder   @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  part          PartsInventory? @relation(fields: [partId], references: [id], onDelete: SetNull)
 
   @@index([purchaseOrderId])
   @@index([partId])
@@ -610,9 +632,9 @@ model RepairPartsUsed {
   addedByUserId String
   addedAt       DateTime @default(now())
 
-  repair   Repair         @relation(fields: [repairId], references: [id], onDelete: Cascade)
-  part     PartsInventory @relation(fields: [partId], references: [id], onDelete: Restrict)
-  addedBy  User           @relation(fields: [addedByUserId], references: [id])
+  repair  Repair         @relation(fields: [repairId], references: [id], onDelete: Cascade)
+  part    PartsInventory @relation(fields: [partId], references: [id], onDelete: Restrict)
+  addedBy User           @relation(fields: [addedByUserId], references: [id])
 
   @@index([repairId])
   @@index([partId])
@@ -694,26 +716,26 @@ model Appointment {
 }
 
 model Task {
-  id                String   @id @default(cuid())
-  tenantId          String
-  shopId            String
-  title             String
-  description       String?
-  status            String   @default("pending") // pending, in_progress, completed, on_hold
-  priority          String   @default("medium") // low, medium, high, urgent
-  assignedToUserId  String?
-  createdByUserId   String
-  dueDate           DateTime?
-  repairId          String?
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
-  deletedAt         DateTime?
-  
-  shop              Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  assignedTo        User?    @relation("AssignedTasks", fields: [assignedToUserId], references: [id])
-  createdBy         User     @relation("CreatedTasks", fields: [createdByUserId], references: [id])
-  repair            Repair?  @relation(fields: [repairId], references: [id])
-  
+  id               String    @id @default(cuid())
+  tenantId         String
+  shopId           String
+  title            String
+  description      String?
+  status           String    @default("pending") // pending, in_progress, completed, on_hold
+  priority         String    @default("medium") // low, medium, high, urgent
+  assignedToUserId String?
+  createdByUserId  String
+  dueDate          DateTime?
+  repairId         String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  deletedAt        DateTime?
+
+  shop       Shop    @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  assignedTo User?   @relation("AssignedTasks", fields: [assignedToUserId], references: [id])
+  createdBy  User    @relation("CreatedTasks", fields: [createdByUserId], references: [id])
+  repair     Repair? @relation(fields: [repairId], references: [id])
+
   @@index([tenantId])
   @@index([shopId])
   @@index([assignedToUserId])
@@ -729,9 +751,9 @@ model StaffRole {
   description String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
-  
-  shop        Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  
+
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
   @@index([tenantId])
   @@index([shopId])
 }
@@ -947,6 +969,8 @@ model BusinessSettings {
   currency         String   @default("LKR") @db.Char(3)
   defaultLanguage  String   @default("en") @map("default_language")
   timezone         String   @default("Asia/Colombo")
+  /// BE-14: a new job for the same device within this many days of the last completion is rework
+  reworkWindowDays Int      @default(30) @map("rework_window_days")
   createdAt        DateTime @default(now()) @map("created_at")
   updatedAt        DateTime @default(now()) @updatedAt @map("updated_at")
 
@@ -973,4 +997,49 @@ model AdminAuditLog {
   @@index([companyId, createdAt])
   @@index([companyId, action, createdAt])
   @@map("admin_audit_logs")
+}
+
+/// BE-14 per-user in-app notifications (the older "Notification" table is per company/branch).
+model UserNotification {
+  id         String    @id @default(cuid())
+  userId     String    @map("user_id")
+  tenantId   String    @map("tenant_id")
+  branchId   String?   @map("branch_id")
+  /// REGISTRATION_REQUEST, LOW_STOCK, OUT_OF_STOCK, OVERDUE_JOB
+  type       String
+  title      String
+  body       String?
+  entityType String?   @map("entity_type")
+  entityId   String?   @map("entity_id")
+  /// one notification per event per user (e.g. overdue:<job id>)
+  dedupeKey  String?   @map("dedupe_key")
+  readAt     DateTime? @map("read_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dedupeKey])
+  @@index([userId, readAt])
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
+
+/// BE-14 daily rollup per branch and department (repair | inventory), in the company's time zone.
+model DailyBranchMetric {
+  id            String   @id @default(cuid())
+  companyId     String   @map("company_id")
+  branchId      String   @map("branch_id")
+  /// department key: repair | inventory
+  department    String
+  day           DateTime @db.Date
+  jobsCreated   Int      @default(0) @map("jobs_created")
+  jobsCompleted Int      @default(0) @map("jobs_completed")
+  revenue       Decimal  @default(0) @db.Decimal(14, 2)
+  reworkCount   Int      @default(0) @map("rework_count")
+  overdue       Int      @default(0)
+  refreshedAt   DateTime @default(now()) @map("refreshed_at")
+
+  @@unique([branchId, department, day])
+  @@index([companyId, day])
+  @@map("daily_branch_metrics")
 }

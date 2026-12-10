@@ -1,4 +1,4 @@
-name: RLS permission and admin setup tests (BE-09, BE-13)
+name: RLS, admin setup and dashboard tests (BE-09, BE-13, BE-14)
 
 on:
   pull_request:
@@ -45,5 +45,8 @@ jobs:
       # After the policies: its functions call the RLS helpers (auth_user_id, auth_tenant_id).
       - name: Apply constraints Prisma cannot express
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f prisma/sql/extra-constraints.sql
-      - name: Permission matrix, policy coverage, API and admin setup tests
+      # After both: metric functions, rollup and notification triggers, trigram indexes.
+      - name: Apply dashboard SQL
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f prisma/sql/dashboard.sql
+      - name: Permission matrix, policy coverage, API, admin setup and dashboard tests
         run: npm test

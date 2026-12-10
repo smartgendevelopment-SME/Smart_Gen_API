@@ -34,9 +34,19 @@ export type ChildTable = {
   update: RoleGroup;
   delete: RoleGroup;
 };
+/** BE-13: a row owned by the whole company (no branch column). */
+export type CompanyTable = {
+  kind: "company";
+  tenant_column: string;
+  select: RoleGroup;
+  insert: RoleGroup;
+  update: RoleGroup;
+  delete: RoleGroup;
+};
 export type CustomTable = { kind: "custom"; select: string; insert: string; update: string; delete: string };
 export type SystemTable = { kind: "system" };
-export type TableRule = BranchTable | ChildTable | CustomTable | SystemTable;
+export type TableRule = BranchTable | ChildTable | CompanyTable | CustomTable | SystemTable;
+export type RuleTable = BranchTable | ChildTable | CompanyTable;
 
 export type RoleMatrix = {
   db_role: string;
@@ -55,7 +65,16 @@ export function loadMatrix(): RoleMatrix {
   return JSON.parse(fs.readFileSync(MATRIX_PATH, "utf8")) as RoleMatrix;
 }
 
+/** Special group: the company super admin (owner) only, whatever their branch roles. */
+export const OWNER_GROUP = "OWNER";
+
+/** True when the group lets nobody in, so no policy is generated for that operation. */
+export function groupIsEmpty(matrix: RoleMatrix, group: RoleGroup): boolean {
+  return group !== OWNER_GROUP && rolesOf(matrix, group).length === 0;
+}
+
 export function rolesOf(matrix: RoleMatrix, group: RoleGroup): string[] {
+  if (group === OWNER_GROUP) return ["ADMIN"]; // the owner acts as ADMIN in every branch
   const roles = matrix.role_groups[group];
   if (!roles) throw new Error(`Unknown role group "${group}" in role_matrix.json`);
   return roles;
@@ -79,6 +98,16 @@ function branchExpr(matrix: RoleMatrix, table: string, rule: BranchTable, roles:
     expr = `(${q(rule.branch_column)} IS NULL AND ${q(rule.tenant_column)} = ${TENANT} AND cardinality(${branchIds(roles)}) > 0) OR (${expr})`;
   }
   return expr;
+}
+
+function companyExpr(matrix: RoleMatrix, rule: CompanyTable, group: RoleGroup): string {
+  const tenant = `${q(rule.tenant_column)} = ${TENANT}`;
+  if (group === OWNER_GROUP) return `${tenant} AND ${IS_ADMIN}`;
+  // Any user holding one of the roles in at least one branch of the company. The owner counts as
+  // ADMIN even before the company has a branch (first-time setup), so groups with ADMIN include them.
+  const roles = rolesOf(matrix, group);
+  const holdsRole = `cardinality(${branchIds(roles)}) > 0`;
+  return `${tenant} AND ${roles.includes("ADMIN") ? `(${IS_ADMIN} OR ${holdsRole})` : holdsRole}`;
 }
 
 function childExpr(matrix: RoleMatrix, table: string, rule: ChildTable, roles: string[]): string {
@@ -109,12 +138,17 @@ function policy(table: string, op: Operation, role: string, expr: string): strin
 function generatedPolicies(matrix: RoleMatrix): string[] {
   const out: string[] = [];
   for (const [table, rule] of Object.entries(matrix.tables)) {
-    if (rule.kind !== "branch" && rule.kind !== "child") continue;
+    if (rule.kind !== "branch" && rule.kind !== "child" && rule.kind !== "company") continue;
     out.push(`-- ${table} (${rule.kind}): ${OPERATIONS.map((op) => `${op}=${rule[op]}`).join(", ")}`);
     for (const op of OPERATIONS) {
+      if (groupIsEmpty(matrix, rule[op])) continue; // no policy = refused
       const roles = rolesOf(matrix, rule[op]);
-      if (roles.length === 0) continue; // no policy = refused
-      const expr = rule.kind === "branch" ? branchExpr(matrix, table, rule, roles, op) : childExpr(matrix, table, rule, roles);
+      const expr =
+        rule.kind === "branch"
+          ? branchExpr(matrix, table, rule, roles, op)
+          : rule.kind === "child"
+            ? childExpr(matrix, table, rule, roles)
+            : companyExpr(matrix, rule, rule[op]);
       out.push(policy(table, op, matrix.db_role, expr));
     }
     out.push("");
@@ -193,6 +227,13 @@ CREATE POLICY "rls_auth_audit_logs_select" ON auth_audit_logs FOR SELECT TO ${R}
          OR user_id IN (SELECT u."id" FROM "User" u WHERE u."shopId" = ANY (${ADMIN}))));
 CREATE POLICY "rls_auth_audit_logs_insert" ON auth_audit_logs FOR INSERT TO ${R}
   WITH CHECK (tenant_id = ${TENANT} AND (actor_id = ${USER} OR (actor_id IS NULL AND user_id = ${USER})));
+
+-- admin_audit_logs (custom, BE-13 configuration audit): append-only; written as yourself; read by the owner,
+-- and by a branch ADMIN for their branches' entries
+CREATE POLICY "rls_admin_audit_logs_select" ON admin_audit_logs FOR SELECT TO ${R}
+  USING (company_id = ${TENANT} AND (${IS_ADMIN} OR branch_id = ANY (${ADMIN})));
+CREATE POLICY "rls_admin_audit_logs_insert" ON admin_audit_logs FOR INSERT TO ${R}
+  WITH CHECK (company_id = ${TENANT} AND actor_id = ${USER});
 
 -- AuditLog (custom, feature-flag changes): append-only; written by LEADS as themselves; read by ADMIN
 CREATE POLICY "rls_AuditLog_select" ON "AuditLog" FOR SELECT TO ${R}

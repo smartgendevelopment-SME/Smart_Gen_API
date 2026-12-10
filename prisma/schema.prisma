@@ -100,11 +100,24 @@ enum DeviceStatus {
 model Tenant {
   id        String   @id @default(cuid())
   name      String
+  /// BE-13 company profile
+  address          String?
+  phone            String?
+  /// Tax identification number. Required when vatRegistered is true.
+  tin              String?
+  vatRegistered    Boolean   @default(false)
+  /// Storage path of the logo in the private company-assets bucket (company/{id}/logo.png)
+  logoPath         String?
+  /// Set when the admin hides the Welcome/Setup screen
+  setupDismissedAt DateTime?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  shops Shop[]
-  users User[]
+  shops            Shop[]
+  users            User[]
+  departments      Department[]
+  businessSettings BusinessSettings?
+  setupSteps       CompanySetupStep[]
 }
 
 model Shop {
@@ -132,6 +145,10 @@ model Shop {
   subscriptionEndDate   DateTime?
   isActive              Boolean             @default(true)
   acceptsStaffRegistrations Boolean         @default(true)
+  /// BE-13 branch code, unique per company (e.g. KDY)
+  code                  String?
+  /// BE-13 code used in invoice numbers, unique per company
+  invoiceCode           String?
   createdAt             DateTime            @default(now())
   updatedAt             DateTime            @updatedAt
 
@@ -148,7 +165,10 @@ model Shop {
   appointments   Appointment[]
   tasks          Task[]
   staffRoles     StaffRole[]
-  
+  userDepartments UserDepartment[]
+
+  @@unique([tenantId, code])
+  @@unique([tenantId, invoiceCode])
   @@index([tenantId])
 }
 
@@ -192,6 +212,7 @@ model User {
   repairNotes             RepairNote[]
   customerNotes           CustomerNote[]
   poAudits                PurchaseOrderAudit[]
+  departments             UserDepartment[]
 
   @@index([tenantId])
   @@index([shopId])
@@ -788,10 +809,20 @@ model Invitation {
   expiresAt    DateTime  @map("expires_at")
   usedAt       DateTime? @map("used_at")
   usedByUserId String?   @map("used_by_user_id")
+  /// The admin who sent the invitation ("invited_by")
   createdById  String?   @map("created_by_id")
   createdAt    DateTime  @default(now()) @map("created_at")
+  /// BE-13: department the invitee joins
+  departmentId String?   @map("department_id")
+  /// BE-13: account created from this invitation (POST /invitations/accept)
+  acceptedAt   DateTime? @map("accepted_at")
+  revokedAt    DateTime? @map("revoked_at")
+  lastSentAt   DateTime? @map("last_sent_at")
+
+  department Department? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
 
   @@index([tenantId])
+  @@index([tenantId, shopId, email])
   @@map("invitations")
 }
 
@@ -849,4 +880,97 @@ model PasswordHistory {
 
   @@index([userId, createdAt])
   @@map("password_history")
+}
+
+// ── BE-13 Admin setup and company configuration ─────────────────────────────
+
+/// Per-company record of setup steps. Status itself is always derived from data;
+/// this only remembers a skip and when a step was first seen complete (for the audit).
+model CompanySetupStep {
+  id          String    @id @default(cuid())
+  companyId   String    @map("company_id")
+  stepKey     String    @map("step_key")
+  skippedAt   DateTime? @map("skipped_at")
+  completedAt DateTime? @map("completed_at")
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  company Tenant @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, stepKey])
+  @@map("company_setup_steps")
+}
+
+model Department {
+  id        String   @id @default(cuid())
+  companyId String   @map("company_id")
+  /// Stable machine key, unique per company (e.g. repair, inventory)
+  key       String
+  name      String
+  /// active | inactive
+  status    String   @default("active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  company     Tenant           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  members     UserDepartment[]
+  invitations Invitation[]
+
+  @@unique([companyId, key])
+  @@map("departments")
+}
+
+model UserDepartment {
+  id           String   @id @default(cuid())
+  userId       String   @map("user_id")
+  departmentId String   @map("department_id")
+  branchId     String   @map("branch_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  department Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  branch     Shop       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, departmentId, branchId])
+  @@index([departmentId])
+  @@index([branchId])
+  @@map("user_departments")
+}
+
+model BusinessSettings {
+  id               String   @id @default(cuid())
+  companyId        String   @unique @map("company_id")
+  vatRate          Decimal  @default(0) @map("vat_rate") @db.Decimal(5, 2)
+  /// per_branch | company (CHECK constraint in the migration)
+  invoiceNumbering String   @default("per_branch") @map("invoice_numbering")
+  invoicePrefix    String   @default("INV") @map("invoice_prefix")
+  nextInvoiceNo    BigInt   @default(1) @map("next_invoice_no")
+  currency         String   @default("LKR") @db.Char(3)
+  defaultLanguage  String   @default("en") @map("default_language")
+  timezone         String   @default("Asia/Colombo")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at")
+
+  company Tenant @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@map("business_settings")
+}
+
+/// BE-13 audit trail for company configuration changes. Append-only (RLS).
+model AdminAuditLog {
+  id         String   @id @default(cuid())
+  companyId  String   @map("company_id")
+  branchId   String?  @map("branch_id")
+  /// null when done by the system (e.g. an invitee accepting)
+  actorId    String?  @map("actor_id")
+  /// SETUP_STEP_COMPLETED, COMPANY_UPDATED, SETTINGS_UPDATED, BRANCH_*, DEPARTMENT_*, INVITE_*
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String?  @map("entity_id")
+  /// { field: [before, after] } for updates, the created values for creates
+  changes    Json?
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([companyId, createdAt])
+  @@index([companyId, action, createdAt])
+  @@map("admin_audit_logs")
 }

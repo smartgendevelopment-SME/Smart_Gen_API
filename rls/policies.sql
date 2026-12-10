@@ -144,12 +144,17 @@ ALTER TABLE "StaffRole" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "Notification" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "ShopSettings" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "invitations" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "user_departments" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "departments" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "business_settings" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "company_setup_steps" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "Tenant" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "Shop" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "User" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "user_branch_roles" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "staff_registration_requests" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "auth_audit_logs" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "admin_audit_logs" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "AuditLog" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "RefreshToken" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "PasswordResetToken" ENABLE ROW LEVEL SECURITY;
@@ -166,7 +171,7 @@ DO $$
 DECLARE p record;
 BEGIN
   FOR p IN SELECT policyname, tablename FROM pg_policies
-            WHERE schemaname = 'public' AND policyname LIKE 'rls\_%' AND tablename IN ('Customer', 'CustomerNote', 'Device', 'Repair', 'RepairNote', 'RepairTimelineEvent', 'Photo', 'RepairPartsUsed', 'Payment', 'PartsInventory', 'Supplier', 'PurchaseOrder', 'PurchaseOrderItem', 'PurchaseOrderAudit', 'Appointment', 'Task', 'StaffRole', 'Notification', 'ShopSettings', 'invitations', 'Tenant', 'Shop', 'User', 'user_branch_roles', 'staff_registration_requests', 'auth_audit_logs', 'AuditLog', 'RefreshToken', 'PasswordResetToken', 'EmailVerificationToken', 'EmailLog', 'RegistrationRequest', 'login_attempts', 'password_reset_requests', 'password_history', 'idempotency_keys') LOOP
+            WHERE schemaname = 'public' AND policyname LIKE 'rls\_%' AND tablename IN ('Customer', 'CustomerNote', 'Device', 'Repair', 'RepairNote', 'RepairTimelineEvent', 'Photo', 'RepairPartsUsed', 'Payment', 'PartsInventory', 'Supplier', 'PurchaseOrder', 'PurchaseOrderItem', 'PurchaseOrderAudit', 'Appointment', 'Task', 'StaffRole', 'Notification', 'ShopSettings', 'invitations', 'user_departments', 'departments', 'business_settings', 'company_setup_steps', 'Tenant', 'Shop', 'User', 'user_branch_roles', 'staff_registration_requests', 'auth_audit_logs', 'admin_audit_logs', 'AuditLog', 'RefreshToken', 'PasswordResetToken', 'EmailVerificationToken', 'EmailLog', 'RegistrationRequest', 'login_attempts', 'password_reset_requests', 'password_history', 'idempotency_keys') LOOP
     EXECUTE format('DROP POLICY %I ON public.%I', p.policyname, p.tablename);
   END LOOP;
 END $$;
@@ -379,6 +384,46 @@ CREATE POLICY "rls_invitations_update" ON "invitations" FOR UPDATE TO app_user
 CREATE POLICY "rls_invitations_delete" ON "invitations" FOR DELETE TO app_user
   USING ("shop_id" = ANY ((SELECT public.auth_branch_ids('{ADMIN}'::text[]))::text[]) AND "tenant_id" = (SELECT public.auth_tenant_id()));
 
+-- user_departments (branch): select=STAFF, insert=ADMIN, update=ADMIN, delete=ADMIN
+CREATE POLICY "rls_user_departments_select" ON "user_departments" FOR SELECT TO app_user
+  USING ("branch_id" = ANY ((SELECT public.auth_branch_ids('{ADMIN,MANAGER,TECHNICIAN,FRONT_DESK}'::text[]))::text[]));
+CREATE POLICY "rls_user_departments_insert" ON "user_departments" FOR INSERT TO app_user
+  WITH CHECK ("branch_id" = ANY ((SELECT public.auth_branch_ids('{ADMIN}'::text[]))::text[]));
+CREATE POLICY "rls_user_departments_update" ON "user_departments" FOR UPDATE TO app_user
+  USING ("branch_id" = ANY ((SELECT public.auth_branch_ids('{ADMIN}'::text[]))::text[]))
+  WITH CHECK ("branch_id" = ANY ((SELECT public.auth_branch_ids('{ADMIN}'::text[]))::text[]));
+CREATE POLICY "rls_user_departments_delete" ON "user_departments" FOR DELETE TO app_user
+  USING ("branch_id" = ANY ((SELECT public.auth_branch_ids('{ADMIN}'::text[]))::text[]));
+
+-- departments (company): select=STAFF, insert=OWNER, update=OWNER, delete=OWNER
+CREATE POLICY "rls_departments_select" ON "departments" FOR SELECT TO app_user
+  USING ("company_id" = (SELECT public.auth_tenant_id()) AND ((SELECT public.is_admin()) OR cardinality((SELECT public.auth_branch_ids('{ADMIN,MANAGER,TECHNICIAN,FRONT_DESK}'::text[]))::text[]) > 0));
+CREATE POLICY "rls_departments_insert" ON "departments" FOR INSERT TO app_user
+  WITH CHECK ("company_id" = (SELECT public.auth_tenant_id()) AND (SELECT public.is_admin()));
+CREATE POLICY "rls_departments_update" ON "departments" FOR UPDATE TO app_user
+  USING ("company_id" = (SELECT public.auth_tenant_id()) AND (SELECT public.is_admin()))
+  WITH CHECK ("company_id" = (SELECT public.auth_tenant_id()) AND (SELECT public.is_admin()));
+CREATE POLICY "rls_departments_delete" ON "departments" FOR DELETE TO app_user
+  USING ("company_id" = (SELECT public.auth_tenant_id()) AND (SELECT public.is_admin()));
+
+-- business_settings (company): select=STAFF, insert=OWNER, update=OWNER, delete=NONE
+CREATE POLICY "rls_business_settings_select" ON "business_settings" FOR SELECT TO app_user
+  USING ("company_id" = (SELECT public.auth_tenant_id()) AND ((SELECT public.is_admin()) OR cardinality((SELECT public.auth_branch_ids('{ADMIN,MANAGER,TECHNICIAN,FRONT_DESK}'::text[]))::text[]) > 0));
+CREATE POLICY "rls_business_settings_insert" ON "business_settings" FOR INSERT TO app_user
+  WITH CHECK ("company_id" = (SELECT public.auth_tenant_id()) AND (SELECT public.is_admin()));
+CREATE POLICY "rls_business_settings_update" ON "business_settings" FOR UPDATE TO app_user
+  USING ("company_id" = (SELECT public.auth_tenant_id()) AND (SELECT public.is_admin()))
+  WITH CHECK ("company_id" = (SELECT public.auth_tenant_id()) AND (SELECT public.is_admin()));
+
+-- company_setup_steps (company): select=OWNER, insert=OWNER, update=OWNER, delete=NONE
+CREATE POLICY "rls_company_setup_steps_select" ON "company_setup_steps" FOR SELECT TO app_user
+  USING ("company_id" = (SELECT public.auth_tenant_id()) AND (SELECT public.is_admin()));
+CREATE POLICY "rls_company_setup_steps_insert" ON "company_setup_steps" FOR INSERT TO app_user
+  WITH CHECK ("company_id" = (SELECT public.auth_tenant_id()) AND (SELECT public.is_admin()));
+CREATE POLICY "rls_company_setup_steps_update" ON "company_setup_steps" FOR UPDATE TO app_user
+  USING ("company_id" = (SELECT public.auth_tenant_id()) AND (SELECT public.is_admin()))
+  WITH CHECK ("company_id" = (SELECT public.auth_tenant_id()) AND (SELECT public.is_admin()));
+
 -- Tenant (custom): read own company; only the super admin edits it
 CREATE POLICY "rls_Tenant_select" ON "Tenant" FOR SELECT TO app_user
   USING ("id" = (SELECT public.auth_tenant_id()) AND cardinality((SELECT public.auth_branch_ids('{ADMIN,MANAGER,TECHNICIAN,FRONT_DESK}'::text[]))::text[]) > 0);
@@ -443,6 +488,13 @@ CREATE POLICY "rls_auth_audit_logs_select" ON auth_audit_logs FOR SELECT TO app_
          OR user_id IN (SELECT u."id" FROM "User" u WHERE u."shopId" = ANY ((SELECT public.auth_branch_ids('{ADMIN}'::text[]))::text[]))));
 CREATE POLICY "rls_auth_audit_logs_insert" ON auth_audit_logs FOR INSERT TO app_user
   WITH CHECK (tenant_id = (SELECT public.auth_tenant_id()) AND (actor_id = (SELECT public.auth_user_id()) OR (actor_id IS NULL AND user_id = (SELECT public.auth_user_id()))));
+
+-- admin_audit_logs (custom, BE-13 configuration audit): append-only; written as yourself; read by the owner,
+-- and by a branch ADMIN for their branches' entries
+CREATE POLICY "rls_admin_audit_logs_select" ON admin_audit_logs FOR SELECT TO app_user
+  USING (company_id = (SELECT public.auth_tenant_id()) AND ((SELECT public.is_admin()) OR branch_id = ANY ((SELECT public.auth_branch_ids('{ADMIN}'::text[]))::text[])));
+CREATE POLICY "rls_admin_audit_logs_insert" ON admin_audit_logs FOR INSERT TO app_user
+  WITH CHECK (company_id = (SELECT public.auth_tenant_id()) AND actor_id = (SELECT public.auth_user_id()));
 
 -- AuditLog (custom, feature-flag changes): append-only; written by LEADS as themselves; read by ADMIN
 CREATE POLICY "rls_AuditLog_select" ON "AuditLog" FOR SELECT TO app_user

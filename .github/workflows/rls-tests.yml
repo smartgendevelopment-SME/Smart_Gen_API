@@ -1,4 +1,4 @@
-name: RLS permission tests (BE-09)
+name: RLS permission and admin setup tests (BE-09, BE-13)
 
 on:
   pull_request:
@@ -40,7 +40,9 @@ jobs:
       # so the schema comes from schema.prisma and RLS from the generated policies file.
       - name: Create schema
         run: npx prisma db push
+      - name: Apply constraints Prisma cannot express
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f prisma/sql/extra-constraints.sql
       - name: Apply RLS policies
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f rls/policies.sql
-      - name: Permission matrix, policy coverage and API tests
+      - name: Permission matrix, policy coverage, API and admin setup tests
         run: npm test

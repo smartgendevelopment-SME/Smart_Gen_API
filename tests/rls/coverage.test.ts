@@ -10,7 +10,7 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "fs";
 import { Client } from "pg";
-import { generateSql, loadMatrix, OPERATIONS, POLICIES_PATH, rolesOf } from "@/rls/generate-policies";
+import { generateSql, groupIsEmpty, loadMatrix, OPERATIONS, POLICIES_PATH } from "@/rls/generate-policies";
 import { testDatabaseUrl } from "./fixtures";
 
 const matrix = loadMatrix();
@@ -42,9 +42,9 @@ test("every allowed matrix cell has a policy, and refused cells have none", asyn
       assert.ok(!OPERATIONS.some((op) => have.has(`${table}:${op}`)), `${table} is service-role only but has a policy`);
       continue;
     }
-    if (rule.kind !== "branch" && rule.kind !== "child") continue;
+    if (rule.kind !== "branch" && rule.kind !== "child" && rule.kind !== "company") continue;
     for (const op of OPERATIONS) {
-      const allowed: boolean = rolesOf(matrix, rule[op]).length > 0;
+      const allowed: boolean = !groupIsEmpty(matrix, rule[op]);
       assert.equal(have.has(`${table}:${op}`), allowed, `${table} ${op}: policy ${allowed ? "missing" : "should not exist"}`);
     }
   }

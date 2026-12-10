@@ -12,10 +12,10 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { Client } from "pg";
-import { loadMatrix, OPERATIONS, rolesOf, type Operation } from "@/rls/generate-policies";
+import { loadMatrix, OPERATIONS, OWNER_GROUP, rolesOf, type Operation } from "@/rls/generate-policies";
 import {
-  allActors, asUser, attempt, BRANCH_KEYS, insertSql, ONE_ROW_PER_BRANCH, rowFor, rowId, seed, cleanup, shopId,
-  testDatabaseUrl, type Actor, type BranchKey,
+  allActors, asUser, attempt, BRANCH_KEYS, COMPANIES, companyRowFor, companyRowId, insertSql, ONE_ROW_PER_BRANCH,
+  ONE_ROW_PER_COMPANY, OWNER_T1, OWNER_T2, rowFor, rowId, seed, cleanup, shopId, testDatabaseUrl, type Actor, type BranchKey,
 } from "./fixtures";
 
 const matrix = loadMatrix();
@@ -83,6 +83,53 @@ for (const actor of allActors()) {
             const deleted = "rows" in del ? del.rows === 1 : ["23503", "23001"].includes(del.error);
             if ("error" in del && !["23503", "23001"].includes(del.error)) assert.fail(`DELETE ${table} in branch ${b}: ${del.message}`);
             assert.equal(deleted, may("delete"), `DELETE ${table} in branch ${b} should be ${may("delete") ? "allowed" : "refused"}`);
+          }
+        });
+      });
+    }
+  });
+}
+
+// BE-13 company-wide tables: a row belongs to a company, not a branch.
+const companyTables = Object.entries(matrix.tables).filter(
+  (e): e is [string, Extract<(typeof matrix.tables)[string], { kind: "company" }>] => e[1].kind === "company",
+);
+const OWNERS = new Set([OWNER_T1.id, OWNER_T2.id]);
+
+/** Does the group let this actor act on their own company's rows? */
+function companyAllows(actor: Actor, group: string): boolean {
+  if (group === OWNER_GROUP) return OWNERS.has(actor.id);
+  const roles = rolesOf(matrix, group);
+  return Object.values(actor.branchRoles).some((r) => r !== undefined && roles.includes(r));
+}
+
+for (const actor of allActors()) {
+  describe(`as ${actor.label} (company tables)`, () => {
+    for (const [table, rule] of companyTables) {
+      test(`${table}: ${OPERATIONS.map((op) => `${op}=${rule[op]}`).join(" ")}`, async () => {
+        await asUser(db, actor.id, async () => {
+          const allowedFor = (op: Operation, company: string) => company === actor.tenant && companyAllows(actor, rule[op]);
+
+          const { rows } = await db.query(`SELECT id FROM "${table}" WHERE id = ANY($1)`, [COMPANIES.map((c) => companyRowId(table, c))]);
+          const expected = COMPANIES.filter((c) => allowedFor("select", c)).map((c) => companyRowId(table, c));
+          assert.deepEqual(rows.map((r) => r.id).sort(), expected.sort(), `SELECT ${table}`);
+
+          for (const company of COMPANIES) {
+            if (ONE_ROW_PER_COMPANY.has(table)) {
+              await db.query(`RESET ROLE`);
+              await db.query(`DELETE FROM "${table}" WHERE id = $1`, [companyRowId(table, company)]);
+              await db.query(`SET LOCAL ROLE app_user`);
+            }
+            const ins = insertSql(table, companyRowFor(table, `rlst_new_${table}_${company}`, company, 1));
+            const insert = await attempt(db, ins.text, ins.values);
+            if (allowedFor("insert", company)) assert.deepEqual(insert, { rows: 1 }, `INSERT ${table} for ${company} should be allowed`);
+            else assert.equal("error" in insert && insert.error, "42501", `INSERT ${table} for ${company} should be refused, got ${JSON.stringify(insert)}`);
+            if (ONE_ROW_PER_COMPANY.has(table)) continue;
+
+            const update = await attempt(db, `UPDATE "${table}" SET id = id WHERE id = $1`, [companyRowId(table, company)]);
+            assert.deepEqual(update, { rows: allowedFor("update", company) ? 1 : 0 }, `UPDATE ${table} of ${company}`);
+            const del = await attempt(db, `DELETE FROM "${table}" WHERE id = $1`, [companyRowId(table, company)]);
+            assert.deepEqual(del, { rows: allowedFor("delete", company) ? 1 : 0 }, `DELETE ${table} of ${company}`);
           }
         });
       });

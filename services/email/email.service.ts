@@ -341,3 +341,52 @@ export const sendPasswordChangedEmail = async (userId: string, email: string, na
   });
   throw lastError;
 };
+
+/**
+ * BE-13 INVITATION email. The link carries the one-time token; it is never logged or stored.
+ * The EmailLog row is filed under the inviting admin (the invitee has no account yet).
+ */
+export const sendInvitationEmail = async (args: {
+  inviterId: string;
+  inviterName: string;
+  to: string;
+  companyName: string;
+  branchName: string;
+  role: string;
+  acceptUrl: string;
+  expiresAt: Date;
+}) => {
+  const escapeHtml = (v: string) =>
+    v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+  const type = "INVITATION";
+
+  let attempts = 0;
+  let lastError: any = null;
+  while (attempts < MAX_RETRIES) {
+    attempts++;
+    try {
+      await transporter.sendMail({
+        from: process.env.SMTP_FROM,
+        to: args.to,
+        subject: `${args.inviterName} invited you to join ${args.companyName}`,
+        html: `<div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+                 <p>Hi,</p>
+                 <p><strong>${escapeHtml(args.inviterName)}</strong> invited you to join
+                 <strong>${escapeHtml(args.companyName)}</strong> (${escapeHtml(args.branchName)})
+                 as <strong>${escapeHtml(args.role)}</strong>.</p>
+                 <p><a href="${args.acceptUrl}">Accept the invitation and create your account</a></p>
+                 <p>The link works once and expires on ${args.expiresAt.toUTCString()}.</p>
+                 <p>If you weren't expecting this, you can ignore this email.</p></div>`,
+      });
+      await emailLog.create({ data: { userId: args.inviterId, email: args.to, type, status: "SENT", attempts } });
+      return;
+    } catch (error: any) {
+      lastError = error;
+      if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
+    }
+  }
+  await emailLog.create({
+    data: { userId: args.inviterId, email: args.to, type, status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
+  });
+  throw lastError;
+};

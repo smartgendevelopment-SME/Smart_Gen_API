@@ -80,10 +80,31 @@ export function rowFor(table: string, id: string, b: BranchKey, actorId = userId
     case "RepairPartsUsed":
       return { id, repairId: rowId("Repair", b), partId: rowId("PartsInventory", b), quantityUsed: 1, unitPrice: 1, totalPrice: 1, addedByUserId: userId(b, "ADMIN") };
     case "PurchaseOrderItem": return { id, purchaseOrderId: rowId("PurchaseOrder", b), partName: id, quantity: 1, unitCost: 1, totalCost: 1 };
+    // (user, department, branch) is unique: the seeded row uses the technician, inserts under test the front desk.
+    case "user_departments": return { id, user_id: userId(b, id === rowId(table, b) ? "TECHNICIAN" : "FRONT_DESK"), department_id: companyRowId("departments", tenantId), branch_id: shop };
     default:
       throw new Error(`No fixture builder for table ${table}: add one to tests/rls/fixtures.ts`);
   }
 }
+
+export const COMPANIES = [T1, T2] as const;
+export const companyRowId = (table: string, company: string) => `rlst_${table}_${company === T1 ? "t1" : "t2"}`;
+
+/** BE-13 company-wide tables (kind=company): one row per company. */
+export const COMPANY_TABLES = ["departments", "business_settings", "company_setup_steps"] as const;
+
+export function companyRowFor(table: string, id: string, company: string, variant = 0): Row {
+  switch (table) {
+    case "departments": return { id, company_id: company, key: `rlst${variant}`, name: id };
+    case "business_settings": return { id, company_id: company };
+    case "company_setup_steps": return { id, company_id: company, step_key: ["branches", "team", "departments"][variant] };
+    default:
+      throw new Error(`No company fixture builder for ${table}: add one to tests/rls/fixtures.ts`);
+  }
+}
+
+/** Company tables with one row per company: the existing row is removed before an insert test. */
+export const ONE_ROW_PER_COMPANY = new Set(["business_settings"]);
 
 /** Tables keyed one-per-branch: the existing row is removed (in the test transaction) before an insert test. */
 export const ONE_ROW_PER_BRANCH = new Set(["ShopSettings"]);
@@ -92,7 +113,7 @@ export const ONE_ROW_PER_BRANCH = new Set(["ShopSettings"]);
 export const FIXTURE_TABLES = [
   "Customer", "Device", "Repair", "Payment", "PartsInventory", "Supplier", "PurchaseOrder", "PurchaseOrderAudit",
   "Appointment", "Task", "StaffRole", "Notification", "ShopSettings", "invitations",
-  "CustomerNote", "RepairNote", "RepairTimelineEvent", "Photo", "RepairPartsUsed", "PurchaseOrderItem",
+  "CustomerNote", "RepairNote", "RepairTimelineEvent", "Photo", "RepairPartsUsed", "PurchaseOrderItem", "user_departments",
 ];
 
 export function insertSql(table: string, row: Row): { text: string; values: unknown[] } {
@@ -110,7 +131,7 @@ export function insertSql(table: string, row: Row): { text: string; values: unkn
   return { text: `INSERT INTO "${table}" (${cols.join(", ")}) VALUES (${vals.join(", ")})`, values };
 }
 
-async function insert(db: Client, table: string, row: Row) {
+export async function insert(db: Client, table: string, row: Row) {
   const { text, values } = insertSql(table, row);
   await db.query(text, values);
 }
@@ -123,6 +144,8 @@ export async function cleanup(db: Client) {
   await db.query(`DELETE FROM "AuditLog" WHERE "tenantId" IN ($1, $2)`, [T1, T2]);
   await db.query(`DELETE FROM "Appointment" WHERE "tenantId" IN ($1, $2)`, [T1, T2]);
   await db.query(`DELETE FROM auth_audit_logs WHERE tenant_id IN ($1, $2)`, [T1, T2]);
+  await db.query(`DELETE FROM admin_audit_logs WHERE company_id IN ($1, $2)`, [T1, T2]);
+  await db.query(`DELETE FROM invitations WHERE tenant_id IN ($1, $2)`, [T1, T2]);
   await db.query(`DELETE FROM user_branch_roles WHERE tenant_id IN ($1, $2)`, [T1, T2]);
   await db.query(`DELETE FROM staff_registration_requests WHERE tenant_id IN ($1, $2)`, [T1, T2]);
   await db.query(`DELETE FROM "Tenant" WHERE id IN ($1, $2)`, [T1, T2]);
@@ -130,7 +153,7 @@ export async function cleanup(db: Client) {
 
 const PASSWORD = "$2b$12$rlstrlstrlstrlstrlstrOq1nYpZ8vZQwz4x9mYV3Nk3JbK5QmQ2e"; // not a usable hash
 
-async function addUser(db: Client, u: { id: string; tenant: string; shop: string | null; role: string; superAdmin?: boolean; active?: boolean; status?: string }) {
+export async function addUser(db: Client, u: { id: string; tenant: string; shop: string | null; role: string; superAdmin?: boolean; active?: boolean; status?: string }) {
   await insert(db, "User", {
     id: u.id,
     tenantId: u.tenant,
@@ -172,6 +195,9 @@ export async function seed(db: Client) {
     id: REQUEST_ID, user_id: APPLICANT_ID, tenant_id: T1, shop_id: shopId("b"), role: "TECHNICIAN", job_title: "Technician", updated_at: raw(NOW),
   });
 
+  for (const table of COMPANY_TABLES) {
+    for (const company of COMPANIES) await insert(db, table, companyRowFor(table, companyRowId(table, company), company));
+  }
   for (const table of FIXTURE_TABLES) {
     for (const b of BRANCH_KEYS) await insert(db, table, rowFor(table, rowId(table, b), b));
   }

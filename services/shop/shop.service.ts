@@ -11,6 +11,7 @@ import { logger } from "@/config/logger.config";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
 import { v4 as uuidv4 } from "uuid";
+import { seedDefaultDepartments } from "@/services/admin/department.service";
 
 const SHOP_CODE_PREFIX = "SHOP-";
 const SHOP_CODE_BYTES = 4;
@@ -98,6 +99,7 @@ export const shopRegister = async (
     const tenant = await tx.tenant.create({
       data: { id: tenant_id, name: shop_name },
     });
+    await seedDefaultDepartments(tx, tenant.id); // BE-13
 
     const shop = await tx.shop.create({
       data: {

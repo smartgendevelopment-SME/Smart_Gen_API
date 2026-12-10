@@ -186,7 +186,7 @@ export const getDashboardAnalytics = async (auth: DashboardAuthContext, days: nu
   }
 
   // 3. Repair Status Distribution
-  const allStatuses = ["NOT_STARTED", "IN_PROGRESS", "READY_TO_TAKE", "DELIVERED", "PAID"];
+  const allStatuses = ["NOT_STARTED", "IN_PROGRESS", "AWAITING_PARTS", "READY_TO_TAKE", "DELIVERED", "PAID", "CANCELLED"];
   const statusCounts = await prisma.repair.groupBy({
     by: ['status'],
     where: baseWhere,

@@ -2,6 +2,7 @@ import "dotenv/config";
 import app from "./app";
 import { prisma } from "./db/prisma";
 import { initSubscriptionJobs } from "./jobs/subscription.job";
+import { initDashboardJobs } from "./jobs/dashboard.job";
 
 const PORT = Number(process.env.PORT ?? 3000);
 
@@ -10,6 +11,7 @@ const server = app.listen(PORT, () => {
   
   // Initialize cron jobs
   initSubscriptionJobs();
+  initDashboardJobs();
 });
 
 async function shutdown(signal: string) {

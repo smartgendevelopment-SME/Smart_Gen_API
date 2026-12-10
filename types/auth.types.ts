@@ -1,6 +1,6 @@
 import type { Request } from "express";
 
-export const AUTH_ROLES = ["ADMIN", "MANAGER", "TECHNICIAN", "CUSTOMER"] as const;
+export const AUTH_ROLES = ["ADMIN", "MANAGER", "TECHNICIAN", "CUSTOMER", "FRONT_DESK"] as const;
 export type AuthRole = (typeof AUTH_ROLES)[number];
 
 export type AuthUser = {

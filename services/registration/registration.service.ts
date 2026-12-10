@@ -5,6 +5,7 @@ import { RegisterShopRequest } from "@/types/dto/shop.dto";
 import { sendAdminApprovalEmail, sendUserPaymentLinkEmail } from "@/services/email/email.service";
 import { verifyPaymentIntent } from "@/services/stripe/stripe.service";
 import { generateUniqueShopCode } from "@/services/shop/shop.service";
+import { seedDefaultDepartments } from "@/services/admin/department.service";
 import bcrypt from "bcrypt";
 
 export const createRegistrationRequest = async (data: RegisterShopRequest) => {
@@ -101,6 +102,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
         update: { name: data.shop_name },
         create: { id: data.tenant_id, name: data.shop_name },
       });
+      await seedDefaultDepartments(tx, tenant.id); // BE-13 (idempotent)
 
       logger.info(`[RegistrationService] Upserting shop: ${data.shop_id}`);
       const shop = await tx.shop.upsert({
@@ -138,6 +140,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
           password: hashedPassword,
           fullName: data.owner.name,
           role: "ADMIN",
+          isSuperAdmin: true, // shop owner
           isActive: true,
           isEmailVerified: true
         },
@@ -149,6 +152,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
           email: data.owner.email.toLowerCase(),
           password: hashedPassword,
           role: "ADMIN",
+          isSuperAdmin: true, // shop owner
           isEmailVerified: true,
           isActive: true
         }
@@ -245,6 +249,7 @@ export const createStaffMember = async (data: any) => {
       password: hashedPassword,
       role: "TECHNICIAN", // default assigned role
       isActive: false, // Must be approved by manager/admin
+      status: "PENDING",
       isEmailVerified: true
     }
   });

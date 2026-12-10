@@ -13,6 +13,33 @@ enum UserRole {
   MANAGER
   TECHNICIAN
   CUSTOMER
+  FRONT_DESK
+}
+
+enum UserStatus {
+  /// Signed up, has not submitted a registration request yet
+  REGISTERED
+  PENDING
+  APPROVED
+  REJECTED
+  DISABLED
+}
+
+enum AuthAuditEvent {
+  LOGIN_SUCCESS
+  LOGIN_FAILED
+  LOGIN_LOCKED
+  REGISTRATION_SUBMITTED
+  REQUEST_APPROVED
+  REQUEST_REJECTED
+  PASSWORD_RESET_REQUESTED
+  PASSWORD_RESET_COMPLETED
+}
+
+enum StaffRegistrationStatus {
+  PENDING
+  APPROVED
+  REJECTED
 }
 
 enum CustomerType {
@@ -73,11 +100,24 @@ enum DeviceStatus {
 model Tenant {
   id        String   @id @default(cuid())
   name      String
+  /// BE-13 company profile
+  address          String?
+  phone            String?
+  /// Tax identification number. Required when vatRegistered is true.
+  tin              String?
+  vatRegistered    Boolean   @default(false)
+  /// Storage path of the logo in the private company-assets bucket (company/{id}/logo.png)
+  logoPath         String?
+  /// Set when the admin hides the Welcome/Setup screen
+  setupDismissedAt DateTime?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  shops Shop[]
-  users User[]
+  shops            Shop[]
+  users            User[]
+  departments      Department[]
+  businessSettings BusinessSettings?
+  setupSteps       CompanySetupStep[]
 }
 
 model Shop {
@@ -105,6 +145,10 @@ model Shop {
   subscriptionEndDate   DateTime?
   isActive              Boolean             @default(true)
   acceptsStaffRegistrations Boolean         @default(true)
+  /// BE-13 branch code, unique per company (e.g. KDY)
+  code                  String?
+  /// BE-13 code used in invoice numbers, unique per company
+  invoiceCode           String?
   createdAt             DateTime            @default(now())
   updatedAt             DateTime            @updatedAt
 
@@ -121,7 +165,10 @@ model Shop {
   appointments   Appointment[]
   tasks          Task[]
   staffRoles     StaffRole[]
-  
+  userDepartments UserDepartment[]
+
+  @@unique([tenantId, code])
+  @@unique([tenantId, invoiceCode])
   @@index([tenantId])
 }
 
@@ -139,6 +186,12 @@ model User {
   specialties     String[] @default([])
   isActive        Boolean  @default(true)
   isEmailVerified Boolean  @default(false)
+  /// Account lifecycle used by sign-in. Kept in sync with isActive.
+  status          UserStatus @default(APPROVED)
+  /// Company owner: can manage every branch of the tenant. Other ADMINs are scoped by user_branch_roles.
+  isSuperAdmin    Boolean    @default(false)
+  /// Access tokens issued before this time are rejected (set on password reset: "sign out everywhere").
+  sessionsValidAfter DateTime?
   twoFactorEnabled Boolean @default(false)
   twoFactorSecret  String?
   createdAt       DateTime @default(now())
@@ -153,11 +206,13 @@ model User {
   emailVerificationTokens EmailVerificationToken[]
   passwordResetTokens     PasswordResetToken[]
   emailLogs               EmailLog[]
+  passwordHistory         PasswordHistory[]
   repairPartsUsed         RepairPartsUsed[]
   appointments            Appointment[] @relation("TechnicianAppointments")
   repairNotes             RepairNote[]
   customerNotes           CustomerNote[]
   poAudits                PurchaseOrderAudit[]
+  departments             UserDepartment[]
 
   @@index([tenantId])
   @@index([shopId])
@@ -165,17 +220,18 @@ model User {
 
 
 model PasswordResetToken {
-  id        String   @id @default(cuid())
+  id        String    @id @default(cuid())
   userId    String
-  token     String   @unique
+  /// SHA-256 (hex) of the token sent by email. The token itself is never stored.
+  tokenHash String    @unique
   expiresAt DateTime
-  used      Boolean  @default(false)
-  createdAt DateTime @default(now())
+  /// Set when the token is used, or when a newer reset request replaces it.
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
-  @@index([token])
 }
 
 model RefreshToken {
@@ -186,6 +242,8 @@ model RefreshToken {
   tokenHash String
   expiresAt DateTime
   revokedAt DateTime?
+  /// Hard end of the session (set by /auth/sign-in). Rotation never extends past it. Null = legacy sliding expiry.
+  absoluteExpiresAt DateTime?
   createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -676,4 +734,243 @@ model StaffRole {
   
   @@index([tenantId])
   @@index([shopId])
+}
+
+/// Failed sign-in counter per (email, IP). 5 failures in 15 min -> locked for 15 min.
+model LoginAttempt {
+  id          String    @id @default(cuid())
+  emailHash   String    @map("email_hash")
+  ip          String
+  failedCount Int       @default(0) @map("failed_count")
+  windowStart DateTime  @default(now()) @map("window_start")
+  lockedUntil DateTime? @map("locked_until")
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([emailHash, ip])
+  @@map("login_attempts")
+}
+
+/// Sign-in audit trail. Never stores passwords; email is stored only as an HMAC.
+model AuthAuditLog {
+  id        String         @id @default(cuid())
+  event     AuthAuditEvent
+  userId    String?        @map("user_id")
+  tenantId  String?        @map("tenant_id")
+  emailHash String         @map("email_hash")
+  ip        String?
+  userAgent String?        @map("user_agent")
+  reason    String?
+  /// Who performed the action, when it is not the user themselves (e.g. the approving admin)
+  actorId   String?        @map("actor_id")
+  createdAt DateTime       @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@index([emailHash])
+  @@index([createdAt])
+  @@map("auth_audit_logs")
+}
+
+/// BE-07: a user's request to join a branch with a role. One row per user; a rejected
+/// request is reused (set back to PENDING) when the user resubmits.
+model StaffRegistrationRequest {
+  id                String                  @id @default(cuid())
+  userId            String                  @unique @map("user_id")
+  tenantId          String                  @map("tenant_id")
+  shopId            String                  @map("shop_id")
+  role              UserRole
+  jobTitle          String                  @map("job_title")
+  employeeId        String?                 @map("employee_id")
+  approverId        String?                 @map("approver_id")
+  noteToAdmin       String?                 @map("note_to_admin")
+  preferredLanguage String                  @default("en") @map("preferred_language")
+  posEnabled        Boolean                 @default(false) @map("pos_enabled")
+  invitationId      String?                 @map("invitation_id")
+  status            StaffRegistrationStatus @default(PENDING)
+  submittedAt       DateTime                @default(now()) @map("submitted_at")
+  reviewedAt        DateTime?               @map("reviewed_at")
+  reviewedById      String?                 @map("reviewed_by_id")
+  rejectReason      String?                 @map("reject_reason")
+  createdAt         DateTime                @default(now()) @map("created_at")
+  updatedAt         DateTime                @default(now()) @updatedAt @map("updated_at")
+
+  @@index([shopId, status])
+  @@index([tenantId])
+  @@map("staff_registration_requests")
+}
+
+/// Invitation that lets someone request the ADMIN role for a company/branch. Only the hash is stored.
+model Invitation {
+  id           String    @id @default(cuid())
+  tokenHash    String    @unique @map("token_hash")
+  tenantId     String    @map("tenant_id")
+  shopId       String    @map("shop_id")
+  role         UserRole  @default(ADMIN)
+  email        String?
+  expiresAt    DateTime  @map("expires_at")
+  usedAt       DateTime? @map("used_at")
+  usedByUserId String?   @map("used_by_user_id")
+  /// The admin who sent the invitation ("invited_by")
+  createdById  String?   @map("created_by_id")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  /// BE-13: department the invitee joins
+  departmentId String?   @map("department_id")
+  /// BE-13: account created from this invitation (POST /invitations/accept)
+  acceptedAt   DateTime? @map("accepted_at")
+  revokedAt    DateTime? @map("revoked_at")
+  lastSentAt   DateTime? @map("last_sent_at")
+
+  department Department? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId])
+  @@index([tenantId, shopId, email])
+  @@map("invitations")
+}
+
+/// Stored result of an idempotent POST, replayed when the same key is sent again.
+model IdempotencyKey {
+  id           String   @id @default(cuid())
+  userId       String   @map("user_id")
+  endpoint     String
+  key          String
+  requestHash  String   @map("request_hash")
+  statusCode   Int      @map("status_code")
+  responseBody Json     @map("response_body")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@unique([userId, endpoint, key])
+  @@map("idempotency_keys")
+}
+
+/// Role a user holds in a branch. Written when a registration request is approved (BE-08).
+model UserBranchRole {
+  id          String   @id @default(cuid())
+  userId      String   @map("user_id")
+  tenantId    String   @map("tenant_id")
+  shopId      String   @map("shop_id")
+  role        UserRole
+  grantedById String?  @map("granted_by_id")
+  grantedAt   DateTime @default(now()) @map("granted_at")
+
+  @@unique([userId, shopId])
+  @@index([shopId, role])
+  @@index([tenantId])
+  @@map("user_branch_roles")
+}
+
+/// One row per accepted forgot-password request (known or unknown email). Used for rate limits (BE-03).
+model PasswordResetRequest {
+  id        String   @id @default(cuid())
+  emailHash String   @map("email_hash")
+  ip        String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([emailHash, createdAt])
+  @@index([ip, createdAt])
+  @@map("password_reset_requests")
+}
+
+/// Previous password hashes, used to block reuse of the last 5 passwords (BE-04).
+model PasswordHistory {
+  id           String   @id @default(cuid())
+  userId       String   @map("user_id")
+  passwordHash String   @map("password_hash")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("password_history")
+}
+
+// ── BE-13 Admin setup and company configuration ─────────────────────────────
+
+/// Per-company record of setup steps. Status itself is always derived from data;
+/// this only remembers a skip and when a step was first seen complete (for the audit).
+model CompanySetupStep {
+  id          String    @id @default(cuid())
+  companyId   String    @map("company_id")
+  stepKey     String    @map("step_key")
+  skippedAt   DateTime? @map("skipped_at")
+  completedAt DateTime? @map("completed_at")
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  company Tenant @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, stepKey])
+  @@map("company_setup_steps")
+}
+
+model Department {
+  id        String   @id @default(cuid())
+  companyId String   @map("company_id")
+  /// Stable machine key, unique per company (e.g. repair, inventory)
+  key       String
+  name      String
+  /// active | inactive
+  status    String   @default("active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  company     Tenant           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  members     UserDepartment[]
+  invitations Invitation[]
+
+  @@unique([companyId, key])
+  @@map("departments")
+}
+
+model UserDepartment {
+  id           String   @id @default(cuid())
+  userId       String   @map("user_id")
+  departmentId String   @map("department_id")
+  branchId     String   @map("branch_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  department Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  branch     Shop       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, departmentId, branchId])
+  @@index([departmentId])
+  @@index([branchId])
+  @@map("user_departments")
+}
+
+model BusinessSettings {
+  id               String   @id @default(cuid())
+  companyId        String   @unique @map("company_id")
+  vatRate          Decimal  @default(0) @map("vat_rate") @db.Decimal(5, 2)
+  /// per_branch | company (CHECK constraint in the migration)
+  invoiceNumbering String   @default("per_branch") @map("invoice_numbering")
+  invoicePrefix    String   @default("INV") @map("invoice_prefix")
+  nextInvoiceNo    BigInt   @default(1) @map("next_invoice_no")
+  currency         String   @default("LKR") @db.Char(3)
+  defaultLanguage  String   @default("en") @map("default_language")
+  timezone         String   @default("Asia/Colombo")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at")
+
+  company Tenant @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@map("business_settings")
+}
+
+/// BE-13 audit trail for company configuration changes. Append-only (RLS).
+model AdminAuditLog {
+  id         String   @id @default(cuid())
+  companyId  String   @map("company_id")
+  branchId   String?  @map("branch_id")
+  /// null when done by the system (e.g. an invitee accepting)
+  actorId    String?  @map("actor_id")
+  /// SETUP_STEP_COMPLETED, COMPANY_UPDATED, SETTINGS_UPDATED, BRANCH_*, DEPARTMENT_*, INVITE_*
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String?  @map("entity_id")
+  /// { field: [before, after] } for updates, the created values for creates
+  changes    Json?
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([companyId, createdAt])
+  @@index([companyId, action, createdAt])
+  @@map("admin_audit_logs")
 }

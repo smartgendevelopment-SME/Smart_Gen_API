@@ -23,6 +23,8 @@ const REPAIR_STATUS_LABELS: Record<string, string> = {
   READY_TO_TAKE: "Ready",
   DELIVERED: "Completed",
   PAID: "Paid",
+  AWAITING_PARTS: "Awaiting Parts",
+  CANCELLED: "Cancelled",
 };
 
 export function repairStatusDisplay(status: RepairReportRow["status"]): string {

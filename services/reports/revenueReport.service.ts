@@ -32,7 +32,9 @@ async function resolveCurrency(tenantId: string, shopId: string | null): Promise
 }
 
 /**
- * Revenue from completed payments tied to repairs that are delivered (invoice proxy — no Invoice model).
+ * Revenue = completed payments received in the window (by payment date). BE-14: the same SQL
+ * definition as the admin dashboard (public.metric_revenue, docs/DATA_DICTIONARY.md), so the two
+ * always agree. The window end is inclusive here, the function's is exclusive: +1 ms.
  */
 export async function getRevenueReport(
   scope: RevenueReportScope,
@@ -40,23 +42,15 @@ export async function getRevenueReport(
 ): Promise<RevenueReportResponse> {
   const { start, end, periodLabel } = window;
 
-  const result = await prisma.payment.aggregate({
-    where: {
-      status: "COMPLETED",
-      paymentDate: { gte: start, lte: end },
-      repairId: { not: null },
-      tenantId: scope.tenantId,
-      ...(scope.shopId ? { shopId: scope.shopId } : {}),
-      repair: {
-        status: "DELIVERED",
-        tenantId: scope.tenantId,
-        ...(scope.shopId ? { shopId: scope.shopId } : {}),
-      },
-    },
-    _sum: { amount: true },
-  });
+  const branchIds = scope.shopId
+    ? [scope.shopId]
+    : (await prisma.shop.findMany({ where: { tenantId: scope.tenantId }, select: { id: true } })).map((s) => s.id);
+  const [{ revenue }] = await prisma.$queryRaw<Array<{ revenue: { toString(): string } }>>`
+    SELECT public.metric_revenue(${branchIds}::text[],
+                                (${start.toISOString()}::timestamptz AT TIME ZONE 'UTC'),
+                                (${new Date(end.getTime() + 1).toISOString()}::timestamptz AT TIME ZONE 'UTC'), 'all') AS revenue`;
 
-  const totalRevenue = moneyToNumber(result._sum.amount);
+  const totalRevenue = moneyToNumber(revenue);
   const currency = await resolveCurrency(scope.tenantId, scope.shopId);
 
   if (totalRevenue === 0) {

@@ -56,3 +56,5 @@ node_modules/
 /generated/prisma
 
 docs/API-Reports.md
+# BE-13 local private file storage (company logos)
+/storage/

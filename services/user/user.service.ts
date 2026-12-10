@@ -1,3 +1,4 @@
+import { auditLog, auditRoleChange } from "@/services/audit/auditLog.service";
 import { prisma } from "@/db/prisma";
 import bcrypt from "bcrypt";
 
@@ -35,16 +36,23 @@ export const createTenantUser = async (
 ) => {
   const passwordHash = await bcrypt.hash(data.password, BCRYPT_ROUNDS);
   try {
-    return await prisma.user.create({
-      data: {
-        email: data.email,
-        fullName: data.fullName ?? data.email,
-        password: passwordHash,
-        role: data.role,
-        tenantId,
-        shopId: data.shopId,
-      },
-      select: { id: true, email: true, role: true, isActive: true, tenantId: true, shopId: true, createdAt: true },
+    return await prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          email: data.email,
+          fullName: data.fullName ?? data.email,
+          password: passwordHash,
+          role: data.role,
+          tenantId,
+          shopId: data.shopId,
+        },
+        select: { id: true, email: true, role: true, isActive: true, tenantId: true, shopId: true, createdAt: true },
+      });
+      await auditLog(
+        { action: "ACCOUNT_CREATED", targetType: "user", targetId: user.id, tenantId, branchId: user.shopId, email: user.email, metadata: { source: "admin_users_api", role: user.role } },
+        tx,
+      );
+      return user;
     });
   } catch (error: any) {
     if (error.code === "P2002") {
@@ -60,10 +68,18 @@ export const updateTenantUser = async (
   data: { email?: string; role?: "ADMIN" | "MANAGER" | "TECHNICIAN" | "CUSTOMER"; isActive?: boolean; shopId?: string | null }
 ) => {
   try {
-    return await prisma.user.update({
-      where: { id, tenantId },
-      data,
-      select: { id: true, email: true, role: true, isActive: true, shopId: true, updatedAt: true },
+    return await prisma.$transaction(async (tx) => {
+      const before = await tx.user.findFirst({ where: { id, tenantId }, select: { role: true, shopId: true } });
+      const user = await tx.user.update({
+        where: { id, tenantId },
+        data: {
+          ...data,
+          ...(data.isActive !== undefined ? { status: data.isActive ? "APPROVED" : "DISABLED" } : {}),
+        },
+        select: { id: true, email: true, role: true, isActive: true, shopId: true, updatedAt: true },
+      });
+      await auditRoleChange(tx, { userId: user.id, tenantId, email: user.email, before, after: user, source: "admin_users_api" });
+      return user;
     });
   } catch (error: any) {
     if (error.code === "P2025") {

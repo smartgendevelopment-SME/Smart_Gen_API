@@ -1,5 +1,6 @@
 -- Constraints and indexes that schema.prisma cannot express.
 -- They are part of the migrations too; this file is for databases built with `prisma db push` (CI, tests).
+-- Apply AFTER rls/policies.sql: company_invites_sent_last_24h calls the RLS helper functions.
 
 ALTER TABLE "business_settings"
   ADD CONSTRAINT "business_settings_invoice_numbering_check" CHECK (invoice_numbering IN ('per_branch', 'company')),

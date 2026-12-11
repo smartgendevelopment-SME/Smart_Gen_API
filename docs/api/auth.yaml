@@ -1,0 +1,1192 @@
+openapi: 3.1.0
+info:
+  title: Smart Gen API - Auth and Registration
+  version: 1.0.0
+  summary: Sign in, sessions, password reset, sign-up, registration requests and their review (BE-02 to BE-08).
+  description: |
+    Contract for every Auth and Register screen. Responses in this file are checked against the
+    real API by the integration tests in `tests/auth/` (CI), so the spec cannot drift from the code.
+
+    ## Flow for a new staff member
+    1. `POST /v1/register/account` creates an unverified account and emails a 6-digit code (BE-05).
+    2. `POST /v1/register/verify` confirms the email.
+    3. `POST /v1/auth/sign-in` returns `403 REGISTRATION_INCOMPLETE` with a short-lived `registration_token`.
+    4. `POST /v1/register/request` (with that token) asks a branch for a role (BE-07).
+       `GET /v1/register/status` shows pending / approved / rejected.
+    5. A branch admin approves or rejects it with `/v1/admin/registrations` (BE-08).
+    6. `POST /v1/auth/sign-in` now returns a session.
+
+    ## Errors
+    Every error has the same body (`Error`): `success: false`, a machine-readable `code` and a
+    human-readable `message`. **The frontend switches on `code`, never on `message`** (messages may change).
+    Some codes carry extra fields (`errors`, `retry_after_seconds`, `registration_token`, ...).
+    Each operation lists exactly the codes it can return. A `500 INTERNAL_ERROR` can happen anywhere
+    and is not repeated on every operation.
+
+    ## Tokens
+    - **Access token** (`bearerAuth`): `session.access_token` from sign-in, sent as `Authorization: Bearer ...`.
+      Valid for 1 hour; renew with `POST /v1/auth/refresh`.
+    - **Refresh token**: an `httpOnly` cookie named `refresh_token` set by sign-in. The browser sends it to
+      `/v1/auth/refresh` and `/v1/auth/logout` automatically (use `credentials: "include"`).
+    - **Registration token** (`registrationAuth`): returned only inside sign-in errors for accounts that are
+      not approved yet; it can call nothing except `/v1/register/request` and `/v1/register/status`.
+  contact:
+    name: Smart Gen backend team
+servers:
+  - url: /api
+    description: Same origin as this page
+tags:
+  - name: Sign in and session
+    description: BE-02 sign in; refresh, logout and current user
+  - name: Password reset
+    description: BE-03 forgot password, BE-04 reset password
+  - name: Sign-up
+    description: BE-05 account registration and email verification
+  - name: Registration request
+    description: BE-07 staff registration request
+  - name: Registration review
+    description: BE-08 admin approval of registration requests
+  - name: Legacy
+    description: Older endpoints kept for existing clients. Do not use in new screens.
+
+paths:
+  /v1/auth/sign-in:
+    post:
+      tags: [Sign in and session]
+      operationId: signIn
+      security: []
+      summary: Sign in with email and password (BE-02)
+      description: |
+        On success sets the `refresh_token` cookie and returns the access token, the user, their role and
+        the branches they can work in.
+
+        Unknown email and wrong password both give `401 INVALID_CREDENTIALS`. Account-state errors
+        (`REGISTRATION_INCOMPLETE`, `ACCOUNT_PENDING`, ...) are only shown to someone who knows the password.
+        After 5 failed attempts the account is locked for 15 minutes (`429 TOO_MANY_ATTEMPTS`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, maxLength: 320, examples: [tech@shop.lk] }
+                password: { type: string, maxLength: 1024, examples: ["S3cure!Pass"] }
+                remember_me:
+                  type: boolean
+                  default: false
+                  description: true keeps the session for 30 days, false for 8 hours.
+      responses:
+        "200":
+          description: Signed in. The `refresh_token` cookie is set.
+          headers:
+            Set-Cookie:
+              description: "`refresh_token=...; HttpOnly; Path=/` (Secure and SameSite=None in production)"
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SignInResponse" }
+        "400": { $ref: "#/components/responses/ValidationError400" }
+        "401":
+          description: Unknown email or wrong password.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_INVALID_CREDENTIALS" }
+        "403":
+          description: |
+            The password is right but the account cannot sign in yet.
+            - `REGISTRATION_INCOMPLETE`: email verified, no registration request yet: go to the request screen.
+            - `ACCOUNT_PENDING`: request waiting for approval: show the status screen.
+            - `ACCOUNT_REJECTED`: request rejected: show the reason and allow a new request.
+            - `EMAIL_NOT_VERIFIED`: sign-up code not entered yet: go to the verify screen.
+            - `ACCOUNT_DISABLED`: contact the administrator.
+
+            The first three include `registration_token` and `registration_token_expires_in` (seconds).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code:
+                        enum: [REGISTRATION_INCOMPLETE, ACCOUNT_PENDING, ACCOUNT_REJECTED, ACCOUNT_DISABLED, EMAIL_NOT_VERIFIED]
+              examples:
+                incomplete:
+                  value:
+                    success: false
+                    code: REGISTRATION_INCOMPLETE
+                    message: Please complete your registration request
+                    registration_token: eyJhbGciOi...
+                    registration_token_expires_in: 3600
+        "429":
+          description: Too many failed attempts; locked until `retry_after_seconds` have passed.
+          headers:
+            Retry-After: { $ref: "#/components/headers/Retry-After" }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/RetryError"
+                  - properties:
+                      code: { const: TOO_MANY_ATTEMPTS }
+
+  /v1/auth/refresh:
+    post:
+      tags: [Sign in and session]
+      operationId: refreshSession
+      security: []
+      summary: Get a new access token
+      description: |
+        Uses the `refresh_token` cookie (or `refreshToken` in the body for older clients) and rotates it:
+        the old refresh token stops working. With the cookie, the new refresh token is only in the cookie.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken: { type: string, description: Only for clients that do not use the cookie. }
+      responses:
+        "200":
+          description: New tokens.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RefreshResponse" }
+        "400":
+          description: No refresh token in the cookie or body.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_VALIDATION_ERROR" }
+        "401":
+          description: Refresh token invalid, expired, revoked or already used. Send the user to sign in.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { const: SESSION_EXPIRED }
+        "403":
+          description: The account has not verified its email.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { const: EMAIL_NOT_VERIFIED }
+
+  /v1/auth/logout:
+    post:
+      tags: [Sign in and session]
+      operationId: logout
+      security: []
+      summary: Sign out this device
+      description: Revokes the refresh token and clears the cookie. Always succeeds for an invalid or expired token.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken: { type: string }
+      responses:
+        "200":
+          description: Signed out.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message]
+                properties:
+                  success: { const: true }
+                  message: { type: string, examples: [Logged out] }
+        "400":
+          description: No refresh token in the cookie or body.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_VALIDATION_ERROR" }
+
+  /v1/auth/me:
+    get:
+      tags: [Sign in and session]
+      operationId: getMe
+      summary: Current user
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: The signed-in user and their branch.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: { const: true }
+                  data:
+                    allOf:
+                      - $ref: "#/components/schemas/SessionUser"
+                      - type: object
+                        required: [createdAt, updatedAt]
+                        properties:
+                          createdAt: { type: string, format: date-time }
+                          updatedAt: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/auth/forgot-password:
+    post:
+      tags: [Password reset]
+      operationId: forgotPassword
+      security: []
+      summary: Email a password reset link (BE-03)
+      description: |
+        Always answers the same way, whether or not the email has an account. The link is valid for
+        30 minutes and opens `/auth/reset-password?token=...` on the frontend. Limits: one email per 45 seconds and
+        5 per day per email, 20 per hour per IP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, maxLength: 320 }
+      responses:
+        "200":
+          description: Request accepted. Show the "check your email" screen and disable resend for `cooldown_seconds`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message, cooldown_seconds]
+                properties:
+                  success: { const: true }
+                  message: { type: string }
+                  cooldown_seconds: { type: integer, examples: [45] }
+        "400":
+          description: email missing or too long.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_VALIDATION_ERROR" }
+        "429":
+          description: Too many requests for this email or IP.
+          headers:
+            Retry-After: { $ref: "#/components/headers/Retry-After" }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/RetryError"
+                  - properties:
+                      code: { const: TOO_MANY_REQUESTS }
+
+  /v1/auth/reset/validate:
+    get:
+      tags: [Password reset]
+      operationId: validateResetLink
+      security: []
+      summary: Check a reset link before showing the form (BE-04)
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Link is usable. Show the form with the masked email.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [email_masked]
+                properties:
+                  email_masked: { type: string, examples: ["t***@shop.lk"] }
+        "410": { $ref: "#/components/responses/LinkExpired" }
+
+  /v1/auth/reset:
+    post:
+      tags: [Password reset]
+      operationId: resetPassword
+      security: []
+      summary: Set a new password from a reset link (BE-04)
+      description: |
+        Burns the link, signs the user out on every device and clears the refresh cookie.
+        A policy or reuse error does not burn the link, so the user can try another password.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, new_password]
+              properties:
+                token: { type: string }
+                new_password: { type: string }
+      responses:
+        "204":
+          description: Password changed. Send the user to sign in.
+        "400":
+          description: token or new_password missing.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_VALIDATION_ERROR" }
+        "410": { $ref: "#/components/responses/LinkExpired" }
+        "422":
+          description: |
+            - `PASSWORD_POLICY`: `failed_rules` lists the rules that failed (`min_length`, `max_length` (72 bytes), `uppercase`, `lowercase`, `number`, `special`).
+            - `PASSWORD_REUSED`: same as one of the last 5 passwords.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { enum: [PASSWORD_POLICY, PASSWORD_REUSED] }
+
+  /v1/register/account:
+    post:
+      tags: [Sign-up]
+      operationId: registerAccount
+      security: []
+      summary: Create an account and email a verification code (BE-05)
+      description: |
+        Creates an unverified account (it cannot sign in yet) and emails a 6-digit code valid for 10 minutes.
+        Send the same `Idempotency-Key` when retrying after a network error: the first response is replayed.
+        The Admin role needs an invitation and is refused here.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, phone, password, role]
+              properties:
+                full_name: { type: string, minLength: 2, maxLength: 120, description: Required (or send `name`). }
+                name: { type: string, minLength: 2, maxLength: 120, description: Alias of full_name. }
+                email: { type: string, format: email }
+                phone: { type: string, pattern: "^\\+?[0-9\\s\\-()]{7,20}$", examples: ["+94 77 123 4567"] }
+                password:
+                  type: string
+                  maxLength: 128
+                  description: 8+ characters with an uppercase letter, a lowercase letter, a number and a symbol.
+                role:
+                  type: string
+                  enum: [manager, technician, front_desk, customer, admin]
+                  description: Case-insensitive.
+                language: { type: string, enum: [en, si, ta], default: en }
+      responses:
+        "201":
+          description: |
+            Account created; go to the verify screen with `user_id`. A retry with the same Idempotency-Key and
+            body gets the same 201 and body again (no second account).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RegisterAccountResponse" }
+        "400": { $ref: "#/components/responses/IdempotencyKeyRequired" }
+        "403":
+          description: The Admin role needs an invitation.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { const: INVITE_REQUIRED }
+        "409":
+          description: Email or phone already belongs to an account.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { enum: [EMAIL_EXISTS, PHONE_EXISTS] }
+        "422":
+          description: |
+            - `VALIDATION_ERROR`: `errors` lists each invalid field.
+            - `PASSWORD_POLICY`: `errors` lists each failed password rule (field `password`).
+            - `IDEMPOTENCY_KEY_MISMATCH`: the key was already used with a different body.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { enum: [VALIDATION_ERROR, PASSWORD_POLICY, IDEMPOTENCY_KEY_MISMATCH] }
+
+  /v1/register/verify:
+    post:
+      tags: [Sign-up]
+      operationId: verifyEmail
+      security: []
+      summary: Confirm the email with the 6-digit code (BE-05)
+      description: 5 wrong codes use up the code; request a new one with `/v1/register/resend`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, code]
+              properties:
+                user_id: { type: string }
+                code: { type: string, pattern: "^\\d{6}$", examples: ["482913"] }
+      responses:
+        "200":
+          description: Email verified. Next step is sign-in, which leads to the registration request.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, email_verified, email_verified_at]
+                properties:
+                  success: { const: true }
+                  email_verified: { const: true }
+                  email_verified_at: { type: string, format: date-time }
+        "404": { $ref: "#/components/responses/UserNotFound" }
+        "409": { $ref: "#/components/responses/AlreadyVerified" }
+        "410":
+          description: The code has expired; request a new one.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { const: CODE_EXPIRED }
+        "422":
+          description: |
+            - `CODE_INVALID`: wrong code; `attempts_left` says how many tries remain (0 = request a new code).
+              Also returned when no code was ever sent.
+            - `VALIDATION_ERROR`: user_id missing or code not 6 digits.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { enum: [CODE_INVALID, VALIDATION_ERROR] }
+        "429":
+          description: The code was locked after too many wrong attempts; request a new one.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { const: TOO_MANY_ATTEMPTS }
+
+  /v1/register/resend:
+    post:
+      tags: [Sign-up]
+      operationId: resendCode
+      security: []
+      summary: Send a new verification code (BE-05)
+      description: Wait 45 seconds between codes; at most 5 codes per hour. A new code replaces the old one.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id]
+              properties:
+                user_id: { type: string }
+      responses:
+        "204":
+          description: New code sent.
+        "404": { $ref: "#/components/responses/UserNotFound" }
+        "409": { $ref: "#/components/responses/AlreadyVerified" }
+        "422":
+          description: user_id missing.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_VALIDATION_ERROR" }
+        "429":
+          description: |
+            - `COOLDOWN_ACTIVE`: less than 45 seconds since the last code.
+            - `TOO_MANY_ATTEMPTS`: 5 codes in the last hour.
+          headers:
+            Retry-After: { $ref: "#/components/headers/Retry-After" }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/RetryError"
+                  - properties:
+                      code: { enum: [COOLDOWN_ACTIVE, TOO_MANY_ATTEMPTS] }
+
+  /v1/register/request:
+    post:
+      tags: [Registration request]
+      operationId: submitRegistrationRequest
+      summary: Ask a branch for a role (BE-07)
+      description: |
+        Uses the registration token from the sign-in error. Sets the account to pending and notifies the
+        branch admins. A rejected user may submit again. Send the same `Idempotency-Key` when retrying.
+      security: [{ registrationAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [role, company_id, branch_id, job_title]
+              properties:
+                role: { type: string, enum: [admin, manager, technician, front_desk], description: Case-insensitive. }
+                company_id: { type: string }
+                branch_id: { type: string }
+                job_title: { type: string, minLength: 1, maxLength: 60 }
+                employee_id: { type: [string, "null"], pattern: "^[A-Za-z0-9][A-Za-z0-9-]{1,19}$" }
+                approver: { type: [string, "null"], description: User id of the admin to notify first. }
+                note_to_admin: { type: [string, "null"], maxLength: 200 }
+                preferred_language: { type: string, enum: [en, si, ta], default: en }
+                pos_enabled: { type: boolean, default: false, description: Only for the front_desk role. }
+                invite_token: { type: [string, "null"], description: Required for the admin role. }
+                user_id: { type: [string, "null"], description: Optional; must match the token. }
+      responses:
+        "200":
+          description: Replay of an earlier request with the same Idempotency-Key and body.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubmitRequestResponse" }
+        "201":
+          description: Request submitted.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubmitRequestResponse" }
+        "400": { $ref: "#/components/responses/IdempotencyKeyRequired" }
+        "401": { $ref: "#/components/responses/RegistrationUnauthorized" }
+        "403":
+          description: |
+            - `FORBIDDEN`: `user_id` is not the token's user.
+            - `ACCOUNT_DISABLED`, `EMAIL_NOT_VERIFIED`: the account cannot submit.
+            - `INVITE_REQUIRED`: admin role without `invite_token`.
+            - `INVITE_INVALID`: invitation invalid, expired, used, or for another email/branch/role.
+            - `REGISTRATION_CLOSED`: the branch does not accept registrations.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { enum: [FORBIDDEN, ACCOUNT_DISABLED, EMAIL_NOT_VERIFIED, INVITE_REQUIRED, INVITE_INVALID, REGISTRATION_CLOSED] }
+        "404":
+          description: The branch does not exist in that company.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { const: BRANCH_NOT_FOUND }
+        "409":
+          description: There is already a pending or approved request.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { const: REQUEST_EXISTS }
+        "422":
+          description: |
+            - `VALIDATION_ERROR`: `errors` lists each invalid or unknown field.
+            - `IDEMPOTENCY_KEY_MISMATCH`: the key was already used with a different body.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { enum: [VALIDATION_ERROR, IDEMPOTENCY_KEY_MISMATCH] }
+
+  /v1/register/status:
+    get:
+      tags: [Registration request]
+      operationId: getRegistrationStatus
+      summary: Status of my registration request (BE-07)
+      security: [{ registrationAuth: [] }]
+      responses:
+        "200":
+          description: Current state; `not_submitted` when there is no request yet.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, submitted_at, company, branch, role, reviewed_at, reject_reason]
+                properties:
+                  status: { type: string, enum: [not_submitted, pending, approved, rejected] }
+                  submitted_at: { type: [string, "null"], format: date-time }
+                  company: { oneOf: [{ $ref: "#/components/schemas/NamedRef" }, { type: "null" }] }
+                  branch: { oneOf: [{ $ref: "#/components/schemas/NamedRef" }, { type: "null" }] }
+                  role: { type: [string, "null"], enum: [admin, manager, technician, front_desk, null] }
+                  reviewed_at: { type: [string, "null"], format: date-time }
+                  reject_reason: { type: [string, "null"] }
+        "401": { $ref: "#/components/responses/RegistrationUnauthorized" }
+
+  /v1/admin/registrations:
+    get:
+      tags: [Registration review]
+      operationId: listRegistrations
+      summary: Registration requests of my branches (BE-08)
+      description: Oldest first. Company owners see every branch; branch admins only their own branches.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+        - name: branch_id
+          in: query
+          description: Only this branch. Wins over the X-Branch-Id header.
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string, enum: [pending, approved, rejected, all], default: pending }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: page_size
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: One page of requests.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, page, page_size]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/RegistrationRequestItem" }
+                  total: { type: integer, minimum: 0 }
+                  page: { type: integer, minimum: 1 }
+                  page_size: { type: integer, minimum: 1 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/NotBranchAdmin" }
+        "422":
+          description: A query parameter is invalid.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_VALIDATION_ERROR" }
+
+  /v1/admin/registrations/{id}/approve:
+    post:
+      tags: [Registration review]
+      operationId: approveRegistration
+      summary: Approve a request (BE-08)
+      description: Activates the account with the requested role (or `role_key`) at the request's branch and emails the applicant.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                role_key:
+                  type: string
+                  enum: [admin, manager, technician, front_desk]
+                  description: Give a different role than the one requested.
+      responses:
+        "200":
+          description: Approved.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id, role, branch_id]
+                properties:
+                  user_id: { type: string }
+                  role: { type: string, enum: [admin, manager, technician, front_desk] }
+                  branch_id: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/NotBranchAdmin" }
+        "404": { $ref: "#/components/responses/RequestNotFound" }
+        "409": { $ref: "#/components/responses/InvalidState" }
+        "422":
+          description: Invalid or unknown body field.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_VALIDATION_ERROR" }
+
+  /v1/admin/registrations/{id}/reject:
+    post:
+      tags: [Registration review]
+      operationId: rejectRegistration
+      summary: Reject a request (BE-08)
+      description: Records the reason and emails it to the applicant, who may submit a new request.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 5, maxLength: 200 }
+      responses:
+        "200":
+          description: Rejected.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [request_id, user_id, status, reject_reason, reviewed_at]
+                properties:
+                  request_id: { type: string }
+                  user_id: { type: string }
+                  status: { const: rejected }
+                  reject_reason: { type: string }
+                  reviewed_at: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/NotBranchAdmin" }
+        "404": { $ref: "#/components/responses/RequestNotFound" }
+        "409": { $ref: "#/components/responses/InvalidState" }
+        "422":
+          description: reason missing, too short or too long.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_VALIDATION_ERROR" }
+
+  /v1/auth/login:
+    post:
+      tags: [Legacy]
+      operationId: legacyLogin
+      security: []
+      deprecated: true
+      summary: Old sign-in (use /v1/auth/sign-in)
+      description: Returns both tokens in the body and has no lockout. Kept for existing clients.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string }
+                password: { type: string }
+      responses:
+        "200":
+          description: Signed in.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, user, accessToken, refreshToken]
+                properties:
+                  success: { const: true }
+                  user: { $ref: "#/components/schemas/SessionUser" }
+                  accessToken: { type: string }
+                  refreshToken: { type: string }
+        "400":
+          description: email or password missing.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_VALIDATION_ERROR" }
+        "401":
+          description: Wrong email or password, or the account is not active.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_INVALID_CREDENTIALS" }
+        "403":
+          description: The account has not verified its email.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { const: EMAIL_NOT_VERIFIED }
+
+  /v1/auth/reset-password:
+    post:
+      tags: [Legacy]
+      operationId: legacyResetPassword
+      security: []
+      deprecated: true
+      summary: Old reset (use /v1/auth/reset)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token: { type: string }
+                password: { type: string }
+      responses:
+        "200":
+          description: Password changed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message]
+                properties:
+                  success: { const: true }
+                  message: { type: string }
+        "400":
+          description: token or password missing.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_VALIDATION_ERROR" }
+        "410": { $ref: "#/components/responses/LinkExpired" }
+        "422":
+          description: Password policy or reuse; same as `/v1/auth/reset`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { enum: [PASSWORD_POLICY, PASSWORD_REUSED] }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token (`session.access_token` from sign-in).
+    registrationAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Registration token from a sign-in error (`registration_token`). Valid for 1 hour.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        A random value (e.g. a UUID) generated once per form submission and reused on retries.
+        Same key + same body replays the first response; same key + different body is `422 IDEMPOTENCY_KEY_MISMATCH`.
+      schema: { type: string, minLength: 1, maxLength: 200, examples: [6f1c2b8e-1d6a-4a53-9a9e-0b8f2b7d4c11] }
+    BranchId:
+      name: X-Branch-Id
+      in: header
+      required: false
+      description: The branch selected in the UI. Same as `?branch_id=`; the query parameter wins when both are sent.
+      schema: { type: string }
+    RequestId:
+      name: id
+      in: path
+      required: true
+      description: Registration request id (`request_id`).
+      schema: { type: string }
+
+  headers:
+    Retry-After:
+      description: Seconds to wait before trying again (same as `retry_after_seconds`).
+      schema: { type: string, pattern: "^[0-9]+$" }
+
+  responses:
+    ValidationError400:
+      description: Required field missing.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error_VALIDATION_ERROR" }
+    Unauthorized:
+      description: |
+        Access token missing, invalid or expired (`UNAUTHORIZED`: refresh and retry once), or revoked by a
+        password reset (`SESSION_REVOKED`: sign in again).
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties:
+                  code: { enum: [UNAUTHORIZED, SESSION_REVOKED] }
+    RegistrationUnauthorized:
+      description: Registration token missing, invalid or expired. Sign in again to get a new one.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties:
+                  code: { const: UNAUTHORIZED }
+    IdempotencyKeyRequired:
+      description: The Idempotency-Key header is missing or longer than 200 characters.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties:
+                  code: { const: IDEMPOTENCY_KEY_REQUIRED }
+    LinkExpired:
+      description: The reset link has expired, was already used or never existed. Offer "request a new link".
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties:
+                  code: { const: LINK_EXPIRED }
+    UserNotFound:
+      description: No account with this user_id.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties:
+                  code: { const: USER_NOT_FOUND }
+    AlreadyVerified:
+      description: The email is already verified; continue to sign in.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties:
+                  code: { const: EMAIL_ALREADY_VERIFIED }
+    NotBranchAdmin:
+      description: The caller is not an admin of that branch (or of any branch).
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties:
+                  code: { const: NOT_BRANCH_ADMIN }
+    RequestNotFound:
+      description: No such request in the caller's company.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties:
+                  code: { const: REQUEST_NOT_FOUND }
+    InvalidState:
+      description: The request was already approved or rejected.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties:
+                  code: { const: INVALID_STATE }
+
+  schemas:
+    ErrorCode:
+      type: string
+      description: Every error code the Auth and Register APIs return. See each operation for when.
+      enum:
+        - VALIDATION_ERROR
+        - INVALID_CREDENTIALS
+        - UNAUTHORIZED
+        - SESSION_REVOKED
+        - SESSION_EXPIRED
+        - REGISTRATION_INCOMPLETE
+        - ACCOUNT_PENDING
+        - ACCOUNT_REJECTED
+        - ACCOUNT_DISABLED
+        - EMAIL_NOT_VERIFIED
+        - TOO_MANY_ATTEMPTS
+        - TOO_MANY_REQUESTS
+        - LINK_EXPIRED
+        - PASSWORD_POLICY
+        - PASSWORD_REUSED
+        - IDEMPOTENCY_KEY_REQUIRED
+        - IDEMPOTENCY_KEY_MISMATCH
+        - INVITE_REQUIRED
+        - INVITE_INVALID
+        - EMAIL_EXISTS
+        - PHONE_EXISTS
+        - USER_NOT_FOUND
+        - EMAIL_ALREADY_VERIFIED
+        - CODE_INVALID
+        - CODE_EXPIRED
+        - COOLDOWN_ACTIVE
+        - FORBIDDEN
+        - REGISTRATION_CLOSED
+        - BRANCH_NOT_FOUND
+        - REQUEST_EXISTS
+        - NOT_BRANCH_ADMIN
+        - REQUEST_NOT_FOUND
+        - INVALID_STATE
+        - INTERNAL_ERROR
+
+    Error:
+      type: object
+      required: [success, code, message]
+      properties:
+        success: { const: false }
+        code: { $ref: "#/components/schemas/ErrorCode" }
+        message: { type: string, description: For logs and fallback display only; do not switch on it. }
+        errors:
+          type: array
+          description: Field errors (VALIDATION_ERROR, PASSWORD_POLICY on sign-up).
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: { type: string }
+              message: { type: string }
+        failed_rules:
+          type: array
+          description: Failed password rules (PASSWORD_POLICY on reset).
+          items: { type: string }
+        attempts_left: { type: integer, minimum: 0, description: CODE_INVALID only. }
+        retry_after_seconds: { type: integer, minimum: 1 }
+        registration_token: { type: string, description: "REGISTRATION_INCOMPLETE, ACCOUNT_PENDING, ACCOUNT_REJECTED only." }
+        registration_token_expires_in: { type: integer, description: Seconds. }
+
+    RetryError:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          required: [retry_after_seconds]
+
+    Error_VALIDATION_ERROR:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - properties:
+            code: { const: VALIDATION_ERROR }
+
+    Error_INVALID_CREDENTIALS:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - properties:
+            code: { const: INVALID_CREDENTIALS }
+
+    NamedRef:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        name: { type: [string, "null"] }
+
+    SignInResponse:
+      type: object
+      required: [success, session, user, role, branches]
+      properties:
+        success: { const: true }
+        session:
+          type: object
+          required: [access_token, expires_at]
+          properties:
+            access_token: { type: string }
+            expires_at: { type: integer, description: Unix time (seconds) when the access token expires. }
+        user:
+          type: object
+          required: [id, full_name, status]
+          properties:
+            id: { type: string }
+            full_name: { type: string }
+            status: { type: string, examples: [APPROVED] }
+        role:
+          type: string
+          enum: [ADMIN, MANAGER, TECHNICIAN, FRONT_DESK, CUSTOMER]
+        branches:
+          type: array
+          description: Branches the user can work in (all of the company's branches for the owner).
+          items: { $ref: "#/components/schemas/NamedRef" }
+
+    SessionUser:
+      type: object
+      required: [id, email, fullName, role, tenantId, shopId]
+      properties:
+        id: { type: string }
+        email: { type: [string, "null"] }
+        fullName: { type: string }
+        role: { type: string, enum: [ADMIN, MANAGER, TECHNICIAN, FRONT_DESK, CUSTOMER] }
+        tenantId: { type: [string, "null"], description: Company id. }
+        shopId: { type: [string, "null"], description: Home branch id. }
+        shopCode: { type: [string, "null"] }
+        shopName: { type: [string, "null"] }
+        shopEmail: { type: [string, "null"] }
+        shopPhone: { type: [string, "null"] }
+        shopAddress: { type: [string, "null"] }
+        shopCity: { type: [string, "null"] }
+        shopCountry: { type: [string, "null"] }
+        shopPostalCode: { type: [string, "null"] }
+        shopTaxNumber: { type: [string, "null"] }
+        shopWebsite: { type: [string, "null"] }
+
+    RefreshResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success: { const: true }
+        data:
+          type: object
+          required: [user, tokens]
+          properties:
+            user: { $ref: "#/components/schemas/SessionUser" }
+            tokens:
+              type: object
+              required: [accessToken]
+              properties:
+                accessToken: { type: string }
+                refreshToken: { type: string, description: Only when the refresh token was sent in the body. }
+
+    RegisterAccountResponse:
+      type: object
+      required: [success, user_id, verification]
+      properties:
+        success: { const: true }
+        user_id: { type: string }
+        verification:
+          type: object
+          required: [method, cooldown_seconds]
+          properties:
+            method: { const: code }
+            cooldown_seconds: { type: integer, examples: [45] }
+
+    SubmitRequestResponse:
+      type: object
+      required: [request_id, status, submitted_at]
+      properties:
+        request_id: { type: string }
+        status: { const: pending }
+        submitted_at: { type: string, format: date-time }
+
+    RegistrationRequestItem:
+      type: object
+      required: [request_id, user, branch, role, job_title, status, submitted_at]
+      properties:
+        request_id: { type: string }
+        user:
+          type: object
+          required: [id, full_name, email, phone]
+          properties:
+            id: { type: string }
+            full_name: { type: [string, "null"] }
+            email: { type: [string, "null"] }
+            phone: { type: [string, "null"] }
+        branch: { $ref: "#/components/schemas/NamedRef" }
+        role: { type: string, enum: [admin, manager, technician, front_desk] }
+        job_title: { type: string }
+        employee_id: { type: [string, "null"] }
+        approver_id: { type: [string, "null"] }
+        note_to_admin: { type: [string, "null"] }
+        preferred_language: { type: string, enum: [en, si, ta] }
+        pos_enabled: { type: boolean }
+        status: { type: string, enum: [pending, approved, rejected] }
+        submitted_at: { type: string, format: date-time }
+        reviewed_at: { type: [string, "null"], format: date-time }
+        reject_reason: { type: [string, "null"] }

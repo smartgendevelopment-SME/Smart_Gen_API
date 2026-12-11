@@ -8,7 +8,7 @@ import type {
 import type { RepairReportPeriod } from "@/types/dto/repairReport.dto";
 import { getPeriodDateRange } from "@/utils/reportPeriod";
 
-const ACTIVE_REPAIR_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "READY_TO_TAKE"] as const;
+const ACTIVE_REPAIR_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "AWAITING_PARTS", "READY_TO_TAKE"] as const;
 const TOP_PARTS_LIMIT = 5;
 
 function partsWhere(scope: InventoryReportScope) {

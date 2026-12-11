@@ -5,7 +5,7 @@ declare global {
     interface User {
       id: string;
       email: string;
-      role: "ADMIN" | "MANAGER" | "TECHNICIAN" | "CUSTOMER";
+      role: "ADMIN" | "MANAGER" | "TECHNICIAN" | "CUSTOMER" | "FRONT_DESK";
       tenantId: string;
       shopId: string | null;
     }

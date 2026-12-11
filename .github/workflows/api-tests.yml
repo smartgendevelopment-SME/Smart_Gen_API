@@ -1,0 +1,78 @@
+name: API checks (BE-09, BE-10, BE-11, BE-12, BE-13, BE-14)
+
+# Runs on every pull request. To block merging when it fails, require the "api" check in
+# GitHub: Settings -> Branches -> branch protection rule for main -> "Require status checks to pass".
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: srm_rls_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/srm_rls_test
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/srm_rls_test
+      ACCESS_TOKEN_SECRET: ci-access-secret
+      REFRESH_TOKEN_SECRET: ci-refresh-secret
+      STRIPE_SECRET_KEY: sk_test_ci
+      STRIPE_WEBHOOK_SECRET: whsec_ci
+      REDIS_HOST: 127.0.0.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      # 1. Lint: the OpenAPI file is valid, and the FE types generated from it are up to date.
+      - name: Lint OpenAPI spec (docs/api/auth.yaml)
+        run: npm run lint:api
+      - name: Check generated API types are up to date
+        run: npm run api:types && git diff --exit-code docs/api/auth.types.ts
+
+      # 2. Typecheck
+      - name: Typecheck
+        run: npx tsc --noEmit -p . 2>&1 | grep -v "scripts/seed-dashboard.ts" | tee /tmp/tsc.log; test ! -s /tmp/tsc.log
+
+      # Test database. The migration history does not replay on an empty database (duplicate init
+      # migrations), so the schema comes from schema.prisma and RLS from the generated policies file.
+      - name: Create schema
+        run: npx prisma db push
+      - name: Apply RLS policies
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f rls/policies.sql
+      # After the policies: its functions call the RLS helpers (auth_user_id, auth_tenant_id).
+      - name: Apply constraints Prisma cannot express
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f prisma/sql/extra-constraints.sql
+      # After both: metric functions, rollup and notification triggers, trigram indexes.
+      - name: Apply dashboard SQL
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f prisma/sql/dashboard.sql
+
+      # 3. Integration tests against the real app and database.
+      - name: Permission matrix, policy coverage, admin setup, dashboard, audit log and email tests
+        run: npm run test:core
+      # Every response is validated against docs/api/auth.yaml; fails if a documented response or
+      # error code is never exercised, or if line coverage of the auth modules drops below 80%.
+      - name: Auth API integration and contract tests (coverage >= 80%)
+        run: npm run test:auth:coverage
+
+      # 4. Report: JUnit results and lcov coverage, kept even when a step fails.
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: auth-test-report
+          path: reports/
+          if-no-files-found: ignore

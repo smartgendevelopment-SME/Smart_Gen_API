@@ -153,6 +153,8 @@ export async function cleanup(db: Client) {
   await db.query(`DELETE FROM "Tenant" WHERE id IN ($1, $2)`, [T1, T2]);
   // BE-14: deleting jobs/payments refreshes the rollup (no foreign key to cascade through).
   await db.query(`DELETE FROM daily_branch_metrics WHERE company_id IN ($1, $2)`, [T1, T2]);
+  // BE-11: emails queued by the suites (the test database is disposable).
+  await db.query(`DELETE FROM email_outbox`);
 }
 
 const PASSWORD = "$2b$12$rlstrlstrlstrlstrlstrOq1nYpZ8vZQwz4x9mYV3Nk3JbK5QmQ2e"; // not a usable hash

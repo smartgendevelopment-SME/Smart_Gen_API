@@ -59,6 +59,7 @@
     "PasswordResetToken":     { "kind": "system" },
     "EmailVerificationToken": { "kind": "system" },
     "EmailLog":               { "kind": "system" },
+    "email_outbox":           { "kind": "system" },
     "RegistrationRequest":    { "kind": "system" },
     "login_attempts":         { "kind": "system" },
     "password_reset_requests":{ "kind": "system" },

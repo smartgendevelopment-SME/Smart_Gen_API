@@ -1085,3 +1085,30 @@ model DailyBranchMetric {
   @@index([companyId, day])
   @@map("daily_branch_metrics")
 }
+
+/// BE-11: transactional email outbox. Every email is queued here and sent by the worker
+/// (services/email/mailer.ts) with retries at 1, 5 and 30 minutes. The payload (recipient and
+/// template variables, which can include a reset link or code) is encrypted and cleared once the
+/// email is sent or has failed for good; to_hash is the only lasting trace of the recipient.
+model EmailOutbox {
+  id                String    @id @default(cuid())
+  toHash            String    @map("to_hash")
+  template          String
+  language          String    @default("en")
+  /// AES-256-GCM, base64url (iv.tag.ciphertext). Null after sent / failed.
+  payload           String?
+  status            String    @default("pending")
+  attempts          Int       @default(0)
+  nextAttemptAt     DateTime  @default(now()) @map("next_attempt_at")
+  lockedUntil       DateTime? @map("locked_until")
+  lastError         String?   @map("last_error")
+  providerMessageId String?   @map("provider_message_id")
+  userId            String?   @map("user_id")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  sentAt            DateTime? @map("sent_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  @@index([status, nextAttemptAt])
+  @@index([toHash, createdAt])
+  @@map("email_outbox")
+}

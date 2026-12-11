@@ -3,6 +3,7 @@ import app from "./app";
 import { prisma } from "./db/prisma";
 import { initSubscriptionJobs } from "./jobs/subscription.job";
 import { initDashboardJobs } from "./jobs/dashboard.job";
+import { startEmailWorker } from "./services/email/mailer";
 
 const PORT = Number(process.env.PORT ?? 3000);
 
@@ -12,6 +13,8 @@ const server = app.listen(PORT, () => {
   // Initialize cron jobs
   initSubscriptionJobs();
   initDashboardJobs();
+  // BE-11: sends queued emails and retries failures (1, 5, 30 min).
+  startEmailWorker();
 });
 
 async function shutdown(signal: string) {

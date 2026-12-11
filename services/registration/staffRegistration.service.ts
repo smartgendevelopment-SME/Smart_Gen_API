@@ -5,7 +5,7 @@ import { logger } from "@/config/logger.config";
 import { RegistrationError } from "@/utils/registrationErrors";
 import type { RegistrationRequestInput } from "@/validators/auth/registration.validator";
 import { auditLog } from "@/services/audit/auditLog.service";
-import { sendAdminNewRequestEmail } from "@/services/email/email.service";
+import { sendAdminNewRequestEmail, sendRequestReceivedEmail } from "@/services/email/email.service";
 
 const ENDPOINT = "POST /register/request";
 
@@ -150,7 +150,8 @@ export async function submitRegistrationRequest(
 
       const moved = await tx.user.updateMany({
         where: { id: user.id, status: { in: ["REGISTERED", "REJECTED"] } },
-        data: { status: "PENDING", isActive: false, tenantId: input.company_id },
+        // preferred_language becomes the account's email language (BE-11).
+        data: { status: "PENDING", isActive: false, tenantId: input.company_id, preferredLanguage: input.preferred_language },
       });
       if (moved.count !== 1) throw new RegistrationError("REQUEST_EXISTS");
 
@@ -188,6 +189,12 @@ export async function submitRegistrationRequest(
   }
 
   // 7. After commit: notify. It may not change the response.
+  if (user.email) {
+    void sendRequestReceivedEmail(
+      { id: user.id, email: user.email, name: user.fullName },
+      { role: input.role, branchName: shop.name },
+    );
+  }
   setImmediate(() => {
     notifyBranchAdmins({
       tenantId: input.company_id,

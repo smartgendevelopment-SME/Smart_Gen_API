@@ -111,7 +111,7 @@ async function issueResetToken(email: string, emailHash: string, ctx: { ip: stri
 
   const user = await prisma.user.findUnique({
     where: { email },
-    select: { id: true, email: true, fullName: true, tenantId: true, shopId: true, status: true },
+    select: { id: true, email: true, fullName: true, tenantId: true, shopId: true, status: true, preferredLanguage: true },
   });
   if (!user || !user.email) {
     await auditLog({ ...audit, reason: "unknown_email" });
@@ -144,17 +144,12 @@ async function issueResetToken(email: string, emailHash: string, ctx: { ip: stri
   // The token is never written to the audit log.
   await auditLog({ ...audit, ...target, reason: "email_queued" });
 
-  const latestRequest = await prisma.staffRegistrationRequest.findUnique({
-    where: { userId: user.id },
-    select: { preferredLanguage: true },
-  });
-
-  const resetUrl = `${process.env.APP_URL ?? ""}/auth/reset-password?token=${encodeURIComponent(token)}`;
-  await sendPasswordResetEmail(user.id, user.email, resetUrl, {
+  // BE-11: queued in the user's language; the link is APP_URL + /auth/reset-password?token=...
+  await sendPasswordResetEmail(user.id, user.email, token, {
     name: user.fullName,
-    language: latestRequest?.preferredLanguage ?? "en",
+    language: user.preferredLanguage,
     expiresInMinutes: RESET_TOKEN_TTL_MINUTES,
-  }).catch((e) => logger.warn({ err: e?.message, userId: user.id }, "[PasswordReset] email failed"));
+  });
 }
 
 // ── BE-04: validate link + reset password ────────────────────────────────

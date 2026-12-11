@@ -68,8 +68,6 @@ async function inviteJson(rows: InviteRow[]) {
 
 const newToken = () => crypto.randomBytes(32).toString("base64url");
 const expiry = () => new Date(Date.now() + INVITE_TTL_DAYS * 24 * 60 * 60 * 1000);
-const acceptUrl = (token: string) =>
-  `${(process.env.FRONTEND_URL ?? process.env.APP_URL ?? "").replace(/\/+$/, "")}/auth/accept-invite?token=${encodeURIComponent(token)}`;
 
 /** 50 invitation emails (new + resent) per company per rolling 24 h. Call inside the transaction, after the lock. */
 async function assertDailyLimit(tx: Prisma.TransactionClient, companyId: string) {
@@ -92,7 +90,8 @@ function sendInBackground(actor: AdminActor, invite: { email: string; shopId: st
         companyName: company?.name ?? "",
         branchName: branch?.name ?? "",
         role: invite.role.replace("_", " ").toLowerCase(),
-        acceptUrl: acceptUrl(token),
+        companyId: actor.tenantId,
+        token,
         expiresAt: invite.expiresAt,
       });
     }).catch((e) => logger.warn({ err: e?.message }, "[Invitation] email failed"));

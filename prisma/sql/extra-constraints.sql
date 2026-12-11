@@ -44,3 +44,10 @@ DO $$ BEGIN
     GRANT EXECUTE ON FUNCTION public.company_invites_sent_last_24h(text) TO app_user;
   END IF;
 END $$;
+
+-- BE-11 email outbox: known statuses and languages; a sent or failed email keeps no recipient or link.
+ALTER TABLE "email_outbox"
+  ADD CONSTRAINT "email_outbox_status_check" CHECK (status IN ('pending', 'sending', 'sent', 'failed')),
+  ADD CONSTRAINT "email_outbox_language_check" CHECK (language IN ('en', 'si', 'ta')),
+  ADD CONSTRAINT "email_outbox_attempts_check" CHECK (attempts >= 0),
+  ADD CONSTRAINT "email_outbox_payload_cleared_check" CHECK (status IN ('pending', 'sending') OR payload IS NULL);

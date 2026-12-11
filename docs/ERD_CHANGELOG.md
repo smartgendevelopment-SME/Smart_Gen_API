@@ -7,6 +7,21 @@ and `rls/policies.sql`.
 
 ---
 
+## 2026-12-17 · BE-11 Email templates and delivery
+
+Migration: `prisma/migrations/20261217120000_email_outbox/migration.sql`. Databases built with
+`prisma db push` get the checks from `prisma/sql/extra-constraints.sql`.
+
+### New table
+
+| Table | Columns | Keys and rules |
+|---|---|---|
+| `email_outbox` | id, to_hash, template, language, payload, status, attempts, next_attempt_at, locked_until, last_error, provider_message_id, user_id, created_at, sent_at, updated_at | status in pending/sending/sent/failed; language in en/si/ta; payload (recipient + template variables) is AES-256-GCM encrypted and must be NULL once sent or failed; to_hash is the HMAC email hash also used by the audit log. Indexes (status, next_attempt_at) and (to_hash, created_at). No foreign keys (user_id is for lookups only). Rows older than 30 days are deleted by the worker. RLS on, service role only (kind `system`). |
+
+`EmailLog` is no longer written; the outbox replaces it for the auth and register emails.
+
+---
+
 ## 2026-12-12 · BE-05 Account registration and email verification (merged in BE-12)
 
 Migration: `prisma/migrations/20261212000000_be05_registration_email_verification/migration.sql`

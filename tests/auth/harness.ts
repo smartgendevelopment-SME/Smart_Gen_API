@@ -36,9 +36,7 @@ export async function startApp() {
   ({ prisma } = await import("@/db/prisma"));
   jwt = await import("@/utils/jwt.util");
   ({ hashEmail } = await import("@/services/auth/loginAttempt.service"));
-  // No real email: every flow only needs sendMail to succeed.
-  const { transporter } = await import("@/config/email.config");
-  (transporter as any).sendMail = async () => ({ messageId: "test" });
+  // No real email: in tests the mailer uses an in-memory provider (BE-11).
 
   server = app.listen(0);
   await new Promise<void>((resolve) => server.once("listening", () => resolve()));

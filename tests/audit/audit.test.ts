@@ -57,9 +57,7 @@ before(async () => {
   ({ signAccessToken, signRegistrationToken } = await import("@/utils/jwt.util"));
   ({ hashEmail } = await import("@/services/auth/loginAttempt.service"));
   ({ hashResetToken } = await import("@/services/auth/passwordReset.service"));
-  // No real email: the flows only need sendMail to succeed.
-  const { transporter } = await import("@/config/email.config");
-  (transporter as any).sendMail = async () => ({ messageId: "test" });
+  // No real email: in tests the mailer uses an in-memory provider (BE-11).
 
   await purgeSideTables();
   await addUser(db, { id: SIGNER, tenant: T1, shop: shopId("a"), role: "TECHNICIAN" });

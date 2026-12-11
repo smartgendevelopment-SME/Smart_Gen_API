@@ -24,7 +24,7 @@ let server: Server;
 let base = "";
 let prisma: typeof import("@/db/prisma").prisma;
 let signAccessToken: typeof import("@/utils/jwt.util").signAccessToken;
-const mails: Array<{ to: string; html: string }> = [];
+let mails: Array<{ to: string; html: string }> = [];
 
 async function cleanupT3() {
   await purgeAudit(db, `DELETE FROM admin_audit_logs WHERE company_id = $1`, [T3]);
@@ -43,12 +43,8 @@ before(async () => {
   const app = (await import("@/app")).default;
   ({ prisma } = await import("@/db/prisma"));
   ({ signAccessToken } = await import("@/utils/jwt.util"));
-  const { transporter } = await import("@/config/email.config");
-  const send = transporter.sendMail.bind(transporter);
-  (transporter as any).sendMail = (msg: any) => {
-    mails.push({ to: String(msg.to), html: String(msg.html ?? "") });
-    return send(msg);
-  };
+  // BE-11: in tests the mailer keeps sent emails in memory.
+  mails = (await import("@/services/email/mailer")).memoryProvider.sent;
   server = app.listen(0);
   await new Promise<void>((resolve) => server.once("listening", () => resolve()));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

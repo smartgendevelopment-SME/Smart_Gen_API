@@ -1,4 +1,4 @@
-name: API checks (BE-09, BE-10, BE-12, BE-13, BE-14)
+name: API checks (BE-09, BE-10, BE-11, BE-12, BE-13, BE-14)
 
 # Runs on every pull request. To block merging when it fails, require the "api" check in
 # GitHub: Settings -> Branches -> branch protection rule for main -> "Require status checks to pass".
@@ -61,7 +61,7 @@ jobs:
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f prisma/sql/dashboard.sql
 
       # 3. Integration tests against the real app and database.
-      - name: Permission matrix, policy coverage, admin setup, dashboard and audit log tests
+      - name: Permission matrix, policy coverage, admin setup, dashboard, audit log and email tests
         run: npm run test:core
       # Every response is validated against docs/api/auth.yaml; fails if a documented response or
       # error code is never exercised, or if line coverage of the auth modules drops below 80%.

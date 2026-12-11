@@ -60,7 +60,8 @@ function signature(bucket: string, objectPath: string, expires: number): string 
 export function signedUrl(bucket: Bucket, objectPath: string, ttlSeconds = 3600): { url: string; expires_at: string } {
   filePath(bucket, objectPath); // validates
   const expires = Math.floor(Date.now() / 1000) + ttlSeconds;
-  const base = (process.env.APP_URL ?? "").replace(/\/+$/, "");
+  // The API's public URL (API_URL); APP_URL is the frontend (BE-11 email links). Falls back for single-host setups.
+  const base = (process.env.API_URL || process.env.APP_URL || "").replace(/\/+$/, "");
   const url = `${base}/api/v1/files/${bucket}/${objectPath}?expires=${expires}&sig=${signature(bucket, objectPath, expires)}`;
   return { url, expires_at: new Date(expires * 1000).toISOString() };
 }

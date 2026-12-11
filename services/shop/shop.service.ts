@@ -1,3 +1,4 @@
+import { auditLog } from "@/services/audit/auditLog.service";
 import { prisma } from "@/db/prisma";
 import type { Prisma } from "@prisma/client";
 import { sendVerificationEmail } from "@/services/email/email.service";
@@ -11,6 +12,7 @@ import { logger } from "@/config/logger.config";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
 import { v4 as uuidv4 } from "uuid";
+import { seedDefaultDepartments } from "@/services/admin/department.service";
 
 const SHOP_CODE_PREFIX = "SHOP-";
 const SHOP_CODE_BYTES = 4;
@@ -98,6 +100,7 @@ export const shopRegister = async (
     const tenant = await tx.tenant.create({
       data: { id: tenant_id, name: shop_name },
     });
+    await seedDefaultDepartments(tx, tenant.id); // BE-13
 
     const shop = await tx.shop.create({
       data: {
@@ -122,6 +125,7 @@ export const shopRegister = async (
         email: owner.email,
         password: hashedPassword,
         role: "ADMIN",
+        isSuperAdmin: true, // shop owner
       },
       select: {
         id: true,
@@ -131,6 +135,10 @@ export const shopRegister = async (
         shopId: true,
       },
     });
+    await auditLog(
+      { action: "ACCOUNT_CREATED", actorId: user.id, targetType: "user", targetId: user.id, tenantId: tenant_id, branchId: shop_id, email: owner.email, metadata: { source: "shop_register", role: "ADMIN" } },
+      tx,
+    );
 
     return { tenant, shop, user };
   });
@@ -213,15 +221,21 @@ export const validateEmailToken = async (token: string): Promise<void> => {
   logger.info(`[validateEmailToken] -> Token valid, verifying user`);
 
   await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-    await tx.user.update({
-      where: { id: verificationToken.userId },
-      data: { isEmailVerified: true },
-    });
-
-    await tx.emailVerificationToken.update({
-      where: { token },
+    // Single use even under concurrent clicks: only one request can flip used=false -> true.
+    const claimed = await tx.emailVerificationToken.updateMany({
+      where: { token, used: false },
       data: { used: true },
     });
+    if (claimed.count !== 1) throw { status: 400, message: "Token already used" };
+    const user = await tx.user.update({
+      where: { id: verificationToken.userId },
+      data: { isEmailVerified: true },
+      select: { id: true, email: true, tenantId: true, shopId: true },
+    });
+    await auditLog(
+      { action: "EMAIL_VERIFIED", actorId: user.id, targetType: "user", targetId: user.id, tenantId: user.tenantId, branchId: user.shopId, email: user.email, metadata: { source: "email_link" } },
+      tx,
+    );
   });
 
   logger.info(`[validateEmailToken] -> Email verified successfully`);

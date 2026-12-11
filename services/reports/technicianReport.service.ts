@@ -7,9 +7,9 @@ import type {
 import type { RepairReportPeriod } from "@/types/dto/repairReport.dto";
 import { getPeriodDateRange } from "@/utils/reportPeriod";
 
-type UserRoleValue = "ADMIN" | "MANAGER" | "TECHNICIAN" | "CUSTOMER";
+type UserRoleValue = "ADMIN" | "MANAGER" | "TECHNICIAN" | "CUSTOMER" | "FRONT_DESK";
 
-const ACTIVE_REPAIR_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "READY_TO_TAKE"] as const;
+const ACTIVE_REPAIR_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "AWAITING_PARTS", "READY_TO_TAKE"] as const;
 
 function roleDisplay(role: UserRoleValue): string {
   switch (role) {
@@ -21,6 +21,8 @@ function roleDisplay(role: UserRoleValue): string {
       return "Technician";
     case "CUSTOMER":
       return "Customer";
+    case "FRONT_DESK":
+      return "Front Desk";
     default:
       return role;
   }

@@ -13,6 +13,38 @@ enum UserRole {
   MANAGER
   TECHNICIAN
   CUSTOMER
+  FRONT_DESK
+}
+
+enum UserStatus {
+  /// BE-05: signed up, email not verified yet (cannot sign in)
+  UNVERIFIED
+  /// Email verified, has not submitted a registration request yet (BE-07)
+  REGISTERED
+  PENDING
+  APPROVED
+  REJECTED
+  DISABLED
+}
+
+enum AuthAuditEvent {
+  LOGIN_SUCCESS
+  LOGIN_FAILED
+  LOGIN_LOCKED
+  REGISTRATION_SUBMITTED
+  REQUEST_APPROVED
+  REQUEST_REJECTED
+  PASSWORD_RESET_REQUESTED
+  PASSWORD_RESET_COMPLETED
+  ACCOUNT_CREATED
+  EMAIL_VERIFIED
+  ROLE_CHANGED
+}
+
+enum StaffRegistrationStatus {
+  PENDING
+  APPROVED
+  REJECTED
 }
 
 enum CustomerType {
@@ -26,6 +58,10 @@ enum RepairStatus {
   READY_TO_TAKE
   DELIVERED
   PAID
+  /// BE-14: waiting for parts (open job)
+  AWAITING_PARTS
+  /// BE-14: cancelled (final, never counted as completed)
+  CANCELLED
 }
 
 enum SubscriptionPlan {
@@ -71,122 +107,158 @@ enum DeviceStatus {
 }
 
 model Tenant {
-  id        String   @id @default(cuid())
-  name      String
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id               String    @id @default(cuid())
+  name             String
+  /// BE-13 company profile
+  address          String?
+  phone            String?
+  /// Tax identification number. Required when vatRegistered is true.
+  tin              String?
+  vatRegistered    Boolean   @default(false)
+  /// Storage path of the logo in the private company-assets bucket (company/{id}/logo.png)
+  logoPath         String?
+  /// Set when the admin hides the Welcome/Setup screen
+  setupDismissedAt DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 
-  shops Shop[]
-  users User[]
+  shops            Shop[]
+  users            User[]
+  departments      Department[]
+  businessSettings BusinessSettings?
+  setupSteps       CompanySetupStep[]
 }
 
 model Shop {
-  id                    String              @id @default(cuid())
-  shopCode              String              @unique
-  tenantId              String
-  name                  String
-  businessRegistration  String?
-  address               String?
-  city                  String?
-  country               String?
-  postalCode            String?
-  phone                 String?
-  email                 String?
-  website               String?
-  logoUrl               String?
-  taxNumber             String?
-  brn                   String?
-  branches              String?
-  repairTypes           String[]
-  plan                  String?
-  subscriptionPlan      SubscriptionPlan?   @default(SINGLE)
-  subscriptionStatus    SubscriptionStatus? @default(SUSPENDED)
-  subscriptionStartDate DateTime?
-  subscriptionEndDate   DateTime?
-  isActive              Boolean             @default(true)
-  acceptsStaffRegistrations Boolean         @default(true)
-  createdAt             DateTime            @default(now())
-  updatedAt             DateTime            @updatedAt
+  id                        String              @id @default(cuid())
+  shopCode                  String              @unique
+  tenantId                  String
+  name                      String
+  businessRegistration      String?
+  address                   String?
+  city                      String?
+  country                   String?
+  postalCode                String?
+  phone                     String?
+  email                     String?
+  website                   String?
+  logoUrl                   String?
+  taxNumber                 String?
+  brn                       String?
+  branches                  String?
+  repairTypes               String[]
+  plan                      String?
+  subscriptionPlan          SubscriptionPlan?   @default(SINGLE)
+  subscriptionStatus        SubscriptionStatus? @default(SUSPENDED)
+  subscriptionStartDate     DateTime?
+  subscriptionEndDate       DateTime?
+  isActive                  Boolean             @default(true)
+  acceptsStaffRegistrations Boolean             @default(true)
+  /// BE-13 branch code, unique per company (e.g. KDY)
+  code                      String?
+  /// BE-13 code used in invoice numbers, unique per company
+  invoiceCode               String?
+  createdAt                 DateTime            @default(now())
+  updatedAt                 DateTime            @updatedAt
 
-  tenant         Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  users          User[]
-  customers      Customer[]
-  devices        Device[]
-  repairs        Repair[]
-  payments       Payment[]
-  partsInventory PartsInventory[]
-  suppliers      Supplier[]
-  purchaseOrders PurchaseOrder[]
-  settings       ShopSettings?
-  appointments   Appointment[]
-  tasks          Task[]
-  staffRoles     StaffRole[]
-  
+  tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  users           User[]
+  customers       Customer[]
+  devices         Device[]
+  repairs         Repair[]
+  payments        Payment[]
+  partsInventory  PartsInventory[]
+  suppliers       Supplier[]
+  purchaseOrders  PurchaseOrder[]
+  settings        ShopSettings?
+  appointments    Appointment[]
+  tasks           Task[]
+  staffRoles      StaffRole[]
+  userDepartments UserDepartment[]
+
+  @@unique([tenantId, code])
+  @@unique([tenantId, invoiceCode])
   @@index([tenantId])
 }
 
 model User {
-  id              String   @id @default(cuid())
-  tenantId        String
-  shopId          String?
-  fullName        String
-  name            String?
-  staffDisplayId  String?
-  email           String?  @unique
-  phone           String?  @unique
-  password        String
-  role            UserRole @default(TECHNICIAN)
-  specialties     String[] @default([])
-  isActive        Boolean  @default(true)
-  isEmailVerified Boolean  @default(false)
-  twoFactorEnabled Boolean @default(false)
-  twoFactorSecret  String?
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
+  id                 String     @id @default(cuid())
+  /// null until a BE-05 sign-up submits a registration request (BE-07) for a company
+  tenantId           String?
+  shopId             String?
+  fullName           String
+  name               String?
+  staffDisplayId     String?
+  email              String?    @unique
+  phone              String?    @unique
+  password           String
+  role               UserRole   @default(TECHNICIAN)
+  specialties        String[]   @default([])
+  isActive           Boolean    @default(true)
+  isEmailVerified    Boolean    @default(false)
+  /// BE-05: when the 6-digit email code was accepted
+  emailVerifiedAt    DateTime?  @map("email_verified_at")
+  preferredLanguage  String     @default("en") @map("preferred_language")
+  /// Account lifecycle used by sign-in. Kept in sync with isActive.
+  status             UserStatus @default(APPROVED)
+  /// Company owner: can manage every branch of the tenant. Other ADMINs are scoped by user_branch_roles.
+  isSuperAdmin       Boolean    @default(false)
+  /// Access tokens issued before this time are rejected (set on password reset: "sign out everywhere").
+  sessionsValidAfter DateTime?
+  twoFactorEnabled   Boolean    @default(false)
+  twoFactorSecret    String?
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
 
-  tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant                  Tenant?                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   shop                    Shop?                    @relation(fields: [shopId], references: [id], onDelete: SetNull)
-  assignedTasks     Task[]   @relation("AssignedTasks")
-  createdTasks      Task[]   @relation("CreatedTasks")
+  assignedTasks           Task[]                   @relation("AssignedTasks")
+  createdTasks            Task[]                   @relation("CreatedTasks")
   repairs                 Repair[]
   refreshTokens           RefreshToken[]
   emailVerificationTokens EmailVerificationToken[]
+  emailVerifications      EmailVerification[]
   passwordResetTokens     PasswordResetToken[]
   emailLogs               EmailLog[]
+  passwordHistory         PasswordHistory[]
   repairPartsUsed         RepairPartsUsed[]
-  appointments            Appointment[] @relation("TechnicianAppointments")
+  appointments            Appointment[]            @relation("TechnicianAppointments")
   repairNotes             RepairNote[]
   customerNotes           CustomerNote[]
   poAudits                PurchaseOrderAudit[]
+  departments             UserDepartment[]
+  userNotifications       UserNotification[]
 
   @@index([tenantId])
   @@index([shopId])
 }
 
-
 model PasswordResetToken {
-  id        String   @id @default(cuid())
+  id        String    @id @default(cuid())
   userId    String
-  token     String   @unique
+  /// SHA-256 (hex) of the token sent by email. The token itself is never stored.
+  tokenHash String    @unique
   expiresAt DateTime
-  used      Boolean  @default(false)
-  createdAt DateTime @default(now())
+  /// Set when the token is used, or when a newer reset request replaces it.
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
-  @@index([token])
 }
 
 model RefreshToken {
-  id        String    @id
-  userId    String
-  tenantId  String
-  shopId    String?
-  tokenHash String
-  expiresAt DateTime
-  revokedAt DateTime?
-  createdAt DateTime  @default(now())
+  id                String    @id
+  userId            String
+  tenantId          String
+  shopId            String?
+  tokenHash         String
+  expiresAt         DateTime
+  revokedAt         DateTime?
+  /// Hard end of the session (set by /auth/sign-in). Rotation never extends past it. Null = legacy sliding expiry.
+  absoluteExpiresAt DateTime?
+  createdAt         DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -205,12 +277,12 @@ model Customer {
   address       String?
   customerType  CustomerType @default(INDIVIDUAL)
   loyaltyPoints Int          @default(0)
-  tier          String   @default("Bronze")
-  tags          String[] @default([])
-  preferences   Json?    @default("{\"preferredContact\": \"Phone\", \"notifications\": {\"email\": true, \"sms\": true, \"push\": true}, \"language\": \"English\"}")
+  tier          String       @default("Bronze")
+  tags          String[]     @default([])
+  preferences   Json?        @default("{\"preferredContact\": \"Phone\", \"notifications\": {\"email\": true, \"sms\": true, \"push\": true}, \"language\": \"English\"}")
 
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   shop         Shop           @relation(fields: [shopId], references: [id], onDelete: Cascade)
   devices      Device[]
@@ -236,9 +308,8 @@ model CustomerNote {
   @@index([customerId])
 }
 
-
 model Device {
-  id         String   @id @default(cuid())
+  id         String       @id @default(cuid())
   tenantId   String
   shopId     String
   customerId String
@@ -249,17 +320,17 @@ model Device {
   serialNo   String?
   price      Int?
   status     DeviceStatus @default(ACTIVE)
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
 
   customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
   shop     Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
   repairs  Repair[]
 
+  @@unique([shopId, imei])
   @@index([tenantId])
   @@index([shopId])
   @@index([customerId])
-  @@unique([shopId, imei])
 }
 
 model Repair {
@@ -276,14 +347,24 @@ model Repair {
   finalCost               Int?
   technicianId            String?
   priority                Priority     @default(MEDIUM)
+  /// BE-14 due date (due_at in the metric definitions)
   estimatedCompletionDate DateTime?
   createdAt               DateTime     @default(now())
   updatedAt               DateTime     @updatedAt
+  /// BE-14: set by a database trigger when the job becomes DELIVERED/PAID, cleared when it reopens
+  completedAt             DateTime?    @map("completed_at")
+  /// BE-14: set by a database trigger when the job becomes CANCELLED
+  cancelledAt             DateTime?    @map("cancelled_at")
+  /// BE-14: the earlier job this one reworks (same device within the rework window; linked by a trigger)
+  reworkOfJobId           String?      @map("rework_of_job_id")
 
-  customer        Customer          @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  device          Device            @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-  shop            Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  technician      User?             @relation(fields: [technicianId], references: [id], onDelete: SetNull)
+  reworkOf Repair?  @relation("Rework", fields: [reworkOfJobId], references: [id], onDelete: SetNull)
+  reworks  Repair[] @relation("Rework")
+
+  customer        Customer              @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  device          Device                @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  shop            Shop                  @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  technician      User?                 @relation(fields: [technicianId], references: [id], onDelete: SetNull)
   photos          Photo[]
   notifications   Notification[]
   payments        Payment[]
@@ -291,12 +372,19 @@ model Repair {
   appointment     Appointment?
   notes           RepairNote[]
   timeline        RepairTimelineEvent[]
-  tasks             Task[]
+  tasks           Task[]
+
   @@index([tenantId])
   @@index([shopId])
   @@index([deviceId])
   @@index([customerId])
   @@index([technicianId])
+  @@index([shopId, status])
+  @@index([completedAt])
+  @@index([technicianId, completedAt])
+  @@index([estimatedCompletionDate])
+  @@index([reworkOfJobId])
+  @@index([deviceId, completedAt])
 }
 
 enum Priority {
@@ -322,7 +410,7 @@ model RepairNote {
 model RepairTimelineEvent {
   id          String   @id @default(cuid())
   repairId    String
-  type        String   // CREATED, STATUS_CHANGE, NOTE_ADDED, etc.
+  type        String // CREATED, STATUS_CHANGE, NOTE_ADDED, etc.
   description String
   userId      String?
   createdAt   DateTime @default(now())
@@ -330,6 +418,7 @@ model RepairTimelineEvent {
   repair Repair @relation(fields: [repairId], references: [id], onDelete: Cascade)
 
   @@index([repairId])
+  @@index([createdAt])
 }
 
 model Photo {
@@ -347,21 +436,21 @@ model Photo {
 }
 
 model Notification {
-  id          String    @id @default(cuid())
-  tenantId    String
-  shopId      String?   // Added for shop-specific in-app alerts
-  repairId    String?
-  channel     String    @default("IN_APP") // Default to in-app
-  to          String?   // Optional for in-app
-  title       String?   // For in-app alerts
-  message     String
-  type        String?   // REPAIR, INVENTORY, etc.
-  isRead      Boolean   @default(false)
-  isCleared   Boolean   @default(false)
-  status      String    @default("PENDING")
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime? @updatedAt
-  sentAt      DateTime?
+  id        String    @id @default(cuid())
+  tenantId  String
+  shopId    String? // Added for shop-specific in-app alerts
+  repairId  String?
+  channel   String    @default("IN_APP") // Default to in-app
+  to        String? // Optional for in-app
+  title     String? // For in-app alerts
+  message   String
+  type      String? // REPAIR, INVENTORY, etc.
+  isRead    Boolean   @default(false)
+  isCleared Boolean   @default(false)
+  status    String    @default("PENDING")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+  sentAt    DateTime?
 
   repair Repair? @relation(fields: [repairId], references: [id], onDelete: SetNull)
 
@@ -428,6 +517,7 @@ model Payment {
   @@index([repairId])
   @@index([customerId])
   @@index([paymentDate])
+  @@index([shopId, paymentDate])
 }
 
 model PartsInventory {
@@ -448,10 +538,10 @@ model PartsInventory {
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
-  shop            Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  shop            Shop                @relation(fields: [shopId], references: [id], onDelete: Cascade)
   repairPartsUsed RepairPartsUsed[]
   supplierId      String?
-  supplier        Supplier?         @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  supplier        Supplier?           @relation(fields: [supplierId], references: [id], onDelete: SetNull)
   poItems         PurchaseOrderItem[]
 
   @@index([tenantId])
@@ -475,32 +565,32 @@ model Supplier {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  shop            Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  purchaseOrders  PurchaseOrder[]
-  inventoryItems  PartsInventory[]
+  shop           Shop             @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  purchaseOrders PurchaseOrder[]
+  inventoryItems PartsInventory[]
 
   @@index([tenantId])
   @@index([shopId])
 }
 
 model PurchaseOrder {
-  id               String   @id @default(cuid())
+  id               String    @id @default(cuid())
   tenantId         String
   shopId           String
   supplierId       String
-  orderNumber      String   @unique
-  status           String   @default("DRAFT") // DRAFT, SENT, RECEIVED, CANCELLED
-  totalAmount      Decimal  @db.Decimal(10, 2)
+  orderNumber      String    @unique
+  status           String    @default("DRAFT") // DRAFT, SENT, RECEIVED, CANCELLED
+  totalAmount      Decimal   @db.Decimal(10, 2)
   notes            String?
   expectedDelivery DateTime?
   receivedAt       DateTime?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 
-  shop            Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  supplier        Supplier          @relation(fields: [supplierId], references: [id], onDelete: Restrict)
-  items           PurchaseOrderItem[]
-  auditLogs       PurchaseOrderAudit[]
+  shop      Shop                 @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  supplier  Supplier             @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  items     PurchaseOrderItem[]
+  auditLogs PurchaseOrderAudit[]
 
   @@index([tenantId])
   @@index([shopId])
@@ -518,25 +608,25 @@ model PurchaseOrderAudit {
   notes           String?
   createdAt       DateTime @default(now())
 
-  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
-  admin           User          @relation(fields: [adminId], references: [id])
+  purchaseOrder PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  admin         User          @relation(fields: [adminId], references: [id])
 
   @@index([purchaseOrderId])
   @@index([shopId])
 }
 
 model PurchaseOrderItem {
-  id              String   @id @default(cuid())
+  id              String  @id @default(cuid())
   purchaseOrderId String
   partId          String?
   partName        String
   sku             String?
   quantity        Int
-  unitCost        Decimal  @db.Decimal(10, 2)
-  totalCost       Decimal  @db.Decimal(10, 2)
+  unitCost        Decimal @db.Decimal(10, 2)
+  totalCost       Decimal @db.Decimal(10, 2)
 
-  purchaseOrder   PurchaseOrder   @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
-  part            PartsInventory? @relation(fields: [partId], references: [id], onDelete: SetNull)
+  purchaseOrder PurchaseOrder   @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  part          PartsInventory? @relation(fields: [partId], references: [id], onDelete: SetNull)
 
   @@index([purchaseOrderId])
   @@index([partId])
@@ -552,9 +642,9 @@ model RepairPartsUsed {
   addedByUserId String
   addedAt       DateTime @default(now())
 
-  repair   Repair         @relation(fields: [repairId], references: [id], onDelete: Cascade)
-  part     PartsInventory @relation(fields: [partId], references: [id], onDelete: Restrict)
-  addedBy  User           @relation(fields: [addedByUserId], references: [id])
+  repair  Repair         @relation(fields: [repairId], references: [id], onDelete: Cascade)
+  part    PartsInventory @relation(fields: [partId], references: [id], onDelete: Restrict)
+  addedBy User           @relation(fields: [addedByUserId], references: [id])
 
   @@index([repairId])
   @@index([partId])
@@ -636,26 +726,26 @@ model Appointment {
 }
 
 model Task {
-  id                String   @id @default(cuid())
-  tenantId          String
-  shopId            String
-  title             String
-  description       String?
-  status            String   @default("pending") // pending, in_progress, completed, on_hold
-  priority          String   @default("medium") // low, medium, high, urgent
-  assignedToUserId  String?
-  createdByUserId   String
-  dueDate           DateTime?
-  repairId          String?
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
-  deletedAt         DateTime?
-  
-  shop              Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  assignedTo        User?    @relation("AssignedTasks", fields: [assignedToUserId], references: [id])
-  createdBy         User     @relation("CreatedTasks", fields: [createdByUserId], references: [id])
-  repair            Repair?  @relation(fields: [repairId], references: [id])
-  
+  id               String    @id @default(cuid())
+  tenantId         String
+  shopId           String
+  title            String
+  description      String?
+  status           String    @default("pending") // pending, in_progress, completed, on_hold
+  priority         String    @default("medium") // low, medium, high, urgent
+  assignedToUserId String?
+  createdByUserId  String
+  dueDate          DateTime?
+  repairId         String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  deletedAt        DateTime?
+
+  shop       Shop    @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  assignedTo User?   @relation("AssignedTasks", fields: [assignedToUserId], references: [id])
+  createdBy  User    @relation("CreatedTasks", fields: [createdByUserId], references: [id])
+  repair     Repair? @relation(fields: [repairId], references: [id])
+
   @@index([tenantId])
   @@index([shopId])
   @@index([assignedToUserId])
@@ -671,9 +761,327 @@ model StaffRole {
   description String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
-  
-  shop        Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  
+
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
   @@index([tenantId])
   @@index([shopId])
+}
+
+/// Failed sign-in counter per (email, IP). 5 failures in 15 min -> locked for 15 min.
+model LoginAttempt {
+  id          String    @id @default(cuid())
+  emailHash   String    @map("email_hash")
+  ip          String
+  failedCount Int       @default(0) @map("failed_count")
+  windowStart DateTime  @default(now()) @map("window_start")
+  lockedUntil DateTime? @map("locked_until")
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([emailHash, ip])
+  @@map("login_attempts")
+}
+
+/// BE-10 auth audit trail: one row per auth or registration event. Append-only (no UPDATE, DELETE
+/// or TRUNCATE for any role, enforced by trigger). Never stores passwords, tokens, codes or emails;
+/// an email is stored only as an HMAC. Written only through services/audit/auditLog.service.ts.
+model AuthAuditLog {
+  id         String         @id @default(cuid())
+  event      AuthAuditEvent
+  /// The account the event is about (also target_id when target_type = 'user')
+  userId     String?        @map("user_id")
+  tenantId   String?        @map("tenant_id")
+  /// Branch the event belongs to; admins read the log by branch
+  branchId   String?        @map("branch_id")
+  emailHash  String?        @map("email_hash")
+  ip         String?
+  userAgent  String?        @map("user_agent")
+  reason     String?
+  /// Who performed the action; null for anonymous events (failed sign-in, reset request)
+  actorId    String?        @map("actor_id")
+  /// What the action was done to: user | registration_request | onboarding_request
+  targetType String?        @map("target_type")
+  targetId   String?        @map("target_id")
+  /// Whitelisted keys only (see AUDIT_METADATA_KEYS)
+  metadata   Json           @default("{}")
+  createdAt  DateTime       @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@index([emailHash])
+  @@index([createdAt])
+  @@index([tenantId, createdAt])
+  @@index([branchId, createdAt])
+  @@index([tenantId, event, createdAt])
+  @@map("auth_audit_logs")
+}
+
+/// BE-07: a user's request to join a branch with a role. One row per user; a rejected
+/// request is reused (set back to PENDING) when the user resubmits.
+model StaffRegistrationRequest {
+  id                String                  @id @default(cuid())
+  userId            String                  @unique @map("user_id")
+  tenantId          String                  @map("tenant_id")
+  shopId            String                  @map("shop_id")
+  role              UserRole
+  jobTitle          String                  @map("job_title")
+  employeeId        String?                 @map("employee_id")
+  approverId        String?                 @map("approver_id")
+  noteToAdmin       String?                 @map("note_to_admin")
+  preferredLanguage String                  @default("en") @map("preferred_language")
+  posEnabled        Boolean                 @default(false) @map("pos_enabled")
+  invitationId      String?                 @map("invitation_id")
+  status            StaffRegistrationStatus @default(PENDING)
+  submittedAt       DateTime                @default(now()) @map("submitted_at")
+  reviewedAt        DateTime?               @map("reviewed_at")
+  reviewedById      String?                 @map("reviewed_by_id")
+  rejectReason      String?                 @map("reject_reason")
+  createdAt         DateTime                @default(now()) @map("created_at")
+  updatedAt         DateTime                @default(now()) @updatedAt @map("updated_at")
+
+  @@index([shopId, status])
+  @@index([tenantId])
+  @@map("staff_registration_requests")
+}
+
+/// Invitation that lets someone request the ADMIN role for a company/branch. Only the hash is stored.
+model Invitation {
+  id           String    @id @default(cuid())
+  tokenHash    String    @unique @map("token_hash")
+  tenantId     String    @map("tenant_id")
+  shopId       String    @map("shop_id")
+  role         UserRole  @default(ADMIN)
+  email        String?
+  expiresAt    DateTime  @map("expires_at")
+  usedAt       DateTime? @map("used_at")
+  usedByUserId String?   @map("used_by_user_id")
+  /// The admin who sent the invitation ("invited_by")
+  createdById  String?   @map("created_by_id")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  /// BE-13: department the invitee joins
+  departmentId String?   @map("department_id")
+  /// BE-13: account created from this invitation (POST /invitations/accept)
+  acceptedAt   DateTime? @map("accepted_at")
+  revokedAt    DateTime? @map("revoked_at")
+  lastSentAt   DateTime? @map("last_sent_at")
+
+  department Department? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId])
+  @@index([tenantId, shopId, email])
+  @@map("invitations")
+}
+
+/// BE-05: 6-digit email verification codes (only the hash is stored; 10-min expiry, max 5 attempts). (hashed, 10-min expiry, max 5 attempts).
+model EmailVerification {
+  id          String    @id @default(cuid())
+  userId      String    @map("user_id")
+  codeHash    String    @map("code_hash")
+  expiresAt   DateTime  @map("expires_at")
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5) @map("max_attempts")
+  isResend    Boolean   @default(false) @map("is_resend")
+  usedAt      DateTime? @map("used_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("email_verifications")
+}
+
+/// Stored result of an idempotent POST, replayed when the same key is sent again.
+model IdempotencyKey {
+  id           String   @id @default(cuid())
+  /// Who the key belongs to: the user id (BE-07 requests) or "public" (BE-05 sign-up, no user yet)
+  scope        String
+  endpoint     String
+  key          String
+  requestHash  String   @map("request_hash")
+  statusCode   Int      @map("status_code")
+  responseBody Json     @map("response_body")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@unique([scope, endpoint, key])
+  @@map("idempotency_keys")
+}
+
+/// Role a user holds in a branch. Written when a registration request is approved (BE-08).
+model UserBranchRole {
+  id          String   @id @default(cuid())
+  userId      String   @map("user_id")
+  tenantId    String   @map("tenant_id")
+  shopId      String   @map("shop_id")
+  role        UserRole
+  grantedById String?  @map("granted_by_id")
+  grantedAt   DateTime @default(now()) @map("granted_at")
+
+  @@unique([userId, shopId])
+  @@index([shopId, role])
+  @@index([tenantId])
+  @@map("user_branch_roles")
+}
+
+/// One row per accepted forgot-password request (known or unknown email). Used for rate limits (BE-03).
+model PasswordResetRequest {
+  id        String   @id @default(cuid())
+  emailHash String   @map("email_hash")
+  ip        String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([emailHash, createdAt])
+  @@index([ip, createdAt])
+  @@map("password_reset_requests")
+}
+
+/// Previous password hashes, used to block reuse of the last 5 passwords (BE-04).
+model PasswordHistory {
+  id           String   @id @default(cuid())
+  userId       String   @map("user_id")
+  passwordHash String   @map("password_hash")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("password_history")
+}
+
+// ── BE-13 Admin setup and company configuration ─────────────────────────────
+
+/// Per-company record of setup steps. Status itself is always derived from data;
+/// this only remembers a skip and when a step was first seen complete (for the audit).
+model CompanySetupStep {
+  id          String    @id @default(cuid())
+  companyId   String    @map("company_id")
+  stepKey     String    @map("step_key")
+  skippedAt   DateTime? @map("skipped_at")
+  completedAt DateTime? @map("completed_at")
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  company Tenant @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, stepKey])
+  @@map("company_setup_steps")
+}
+
+model Department {
+  id        String   @id @default(cuid())
+  companyId String   @map("company_id")
+  /// Stable machine key, unique per company (e.g. repair, inventory)
+  key       String
+  name      String
+  /// active | inactive
+  status    String   @default("active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  company     Tenant           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  members     UserDepartment[]
+  invitations Invitation[]
+
+  @@unique([companyId, key])
+  @@map("departments")
+}
+
+model UserDepartment {
+  id           String   @id @default(cuid())
+  userId       String   @map("user_id")
+  departmentId String   @map("department_id")
+  branchId     String   @map("branch_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  department Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  branch     Shop       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, departmentId, branchId])
+  @@index([departmentId])
+  @@index([branchId])
+  @@map("user_departments")
+}
+
+model BusinessSettings {
+  id               String   @id @default(cuid())
+  companyId        String   @unique @map("company_id")
+  vatRate          Decimal  @default(0) @map("vat_rate") @db.Decimal(5, 2)
+  /// per_branch | company (CHECK constraint in the migration)
+  invoiceNumbering String   @default("per_branch") @map("invoice_numbering")
+  invoicePrefix    String   @default("INV") @map("invoice_prefix")
+  nextInvoiceNo    BigInt   @default(1) @map("next_invoice_no")
+  currency         String   @default("LKR") @db.Char(3)
+  defaultLanguage  String   @default("en") @map("default_language")
+  timezone         String   @default("Asia/Colombo")
+  /// BE-14: a new job for the same device within this many days of the last completion is rework
+  reworkWindowDays Int      @default(30) @map("rework_window_days")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at")
+
+  company Tenant @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@map("business_settings")
+}
+
+/// BE-13 audit trail for company configuration changes. Append-only (RLS).
+model AdminAuditLog {
+  id         String   @id @default(cuid())
+  companyId  String   @map("company_id")
+  branchId   String?  @map("branch_id")
+  /// null when done by the system (e.g. an invitee accepting)
+  actorId    String?  @map("actor_id")
+  /// SETUP_STEP_COMPLETED, COMPANY_UPDATED, SETTINGS_UPDATED, BRANCH_*, DEPARTMENT_*, INVITE_*
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String?  @map("entity_id")
+  /// { field: [before, after] } for updates, the created values for creates
+  changes    Json?
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([companyId, createdAt])
+  @@index([companyId, action, createdAt])
+  @@map("admin_audit_logs")
+}
+
+/// BE-14 per-user in-app notifications (the older "Notification" table is per company/branch).
+model UserNotification {
+  id         String    @id @default(cuid())
+  userId     String    @map("user_id")
+  tenantId   String    @map("tenant_id")
+  branchId   String?   @map("branch_id")
+  /// REGISTRATION_REQUEST, LOW_STOCK, OUT_OF_STOCK, OVERDUE_JOB
+  type       String
+  title      String
+  body       String?
+  entityType String?   @map("entity_type")
+  entityId   String?   @map("entity_id")
+  /// one notification per event per user (e.g. overdue:<job id>)
+  dedupeKey  String?   @map("dedupe_key")
+  readAt     DateTime? @map("read_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dedupeKey])
+  @@index([userId, readAt])
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
+
+/// BE-14 daily rollup per branch and department (repair | inventory), in the company's time zone.
+model DailyBranchMetric {
+  id            String   @id @default(cuid())
+  companyId     String   @map("company_id")
+  branchId      String   @map("branch_id")
+  /// department key: repair | inventory
+  department    String
+  day           DateTime @db.Date
+  jobsCreated   Int      @default(0) @map("jobs_created")
+  jobsCompleted Int      @default(0) @map("jobs_completed")
+  revenue       Decimal  @default(0) @db.Decimal(14, 2)
+  reworkCount   Int      @default(0) @map("rework_count")
+  overdue       Int      @default(0)
+  refreshedAt   DateTime @default(now()) @map("refreshed_at")
+
+  @@unique([branchId, department, day])
+  @@index([companyId, day])
+  @@map("daily_branch_metrics")
 }

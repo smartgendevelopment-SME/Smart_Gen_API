@@ -1,12 +1,14 @@
-name: RLS, admin setup, dashboard and audit tests (BE-09, BE-10, BE-13, BE-14)
+name: API checks (BE-09, BE-10, BE-12, BE-13, BE-14)
 
+# Runs on every pull request. To block merging when it fails, require the "api" check in
+# GitHub: Settings -> Branches -> branch protection rule for main -> "Require status checks to pass".
 on:
   pull_request:
   push:
     branches: [main, develop]
 
 jobs:
-  rls:
+  api:
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -34,10 +36,19 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+
+      # 1. Lint: the OpenAPI file is valid, and the FE types generated from it are up to date.
+      - name: Lint OpenAPI spec (docs/api/auth.yaml)
+        run: npm run lint:api
+      - name: Check generated API types are up to date
+        run: npm run api:types && git diff --exit-code docs/api/auth.types.ts
+
+      # 2. Typecheck
       - name: Typecheck
         run: npx tsc --noEmit -p . 2>&1 | grep -v "scripts/seed-dashboard.ts" | tee /tmp/tsc.log; test ! -s /tmp/tsc.log
-      # The migration history does not replay on an empty database (duplicate init migrations),
-      # so the schema comes from schema.prisma and RLS from the generated policies file.
+
+      # Test database. The migration history does not replay on an empty database (duplicate init
+      # migrations), so the schema comes from schema.prisma and RLS from the generated policies file.
       - name: Create schema
         run: npx prisma db push
       - name: Apply RLS policies
@@ -48,5 +59,20 @@ jobs:
       # After both: metric functions, rollup and notification triggers, trigram indexes.
       - name: Apply dashboard SQL
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f prisma/sql/dashboard.sql
-      - name: Permission matrix, policy coverage, API, admin setup, dashboard and audit log tests
-        run: npm test
+
+      # 3. Integration tests against the real app and database.
+      - name: Permission matrix, policy coverage, admin setup, dashboard and audit log tests
+        run: npm run test:core
+      # Every response is validated against docs/api/auth.yaml; fails if a documented response or
+      # error code is never exercised, or if line coverage of the auth modules drops below 80%.
+      - name: Auth API integration and contract tests (coverage >= 80%)
+        run: npm run test:auth:coverage
+
+      # 4. Report: JUnit results and lcov coverage, kept even when a step fails.
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: auth-test-report
+          path: reports/
+          if-no-files-found: ignore

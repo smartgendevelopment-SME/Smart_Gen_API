@@ -108,7 +108,8 @@ export async function signIn(
   const branches = await getUserBranches(user);
   const sessionTtl = input.rememberMe ? REMEMBER_ME_SESSION_TTL_MS : SESSION_TTL_MS;
   const tokens = await createTokensForUser(
-    { id: user.id, email, role: user.role, tenantId: user.tenantId, shopId: user.shopId },
+    // tenantId is set: accountBlockReason refuses accounts without a company.
+    { id: user.id, email, role: user.role, tenantId: user.tenantId!, shopId: user.shopId },
     {
       absoluteExpiresAt: new Date(Date.now() + sessionTtl),
       accessExpiresInSeconds: SIGN_IN_ACCESS_TTL_SECONDS,
@@ -143,15 +144,18 @@ export async function signIn(
 const REGISTRATION_FLOW_CODES: AuthErrorCode[] = ["REGISTRATION_INCOMPLETE", "ACCOUNT_PENDING", "ACCOUNT_REJECTED"];
 
 function accountBlockReason(user: {
+  tenantId: string | null;
   status: string;
   isActive: boolean;
   isEmailVerified: boolean;
   _count: { emailVerificationTokens: number };
 }): AuthErrorCode | null {
+  // BE-05: a self-registered account must enter its email code before anything else.
+  if (user.status === "UNVERIFIED") return "EMAIL_NOT_VERIFIED";
   if (user.status === "REGISTERED") return "REGISTRATION_INCOMPLETE";
   if (user.status === "PENDING") return "ACCOUNT_PENDING";
   if (user.status === "REJECTED") return "ACCOUNT_REJECTED";
-  if (user.status === "DISABLED" || !user.isActive) return "ACCOUNT_DISABLED";
+  if (user.status === "DISABLED" || !user.isActive || !user.tenantId) return "ACCOUNT_DISABLED";
   // Only accounts that were sent a verification email must complete it
   // (admin-created staff never receive one and are verified by the admin creating them).
   if (!user.isEmailVerified && user._count.emailVerificationTokens > 0) return "EMAIL_NOT_VERIFIED";

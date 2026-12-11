@@ -56,6 +56,69 @@ export const sendVerificationEmail = async (
   throw lastError;
 };
 
+export const sendVerificationCodeEmail = async (
+  userId: string,
+  email: string,
+  code: string
+) => {
+  // Dev only: print the code so sign-up can be tried without a mail server (never in production or tests).
+  if (process.env.NODE_ENV !== "production" && process.env.NODE_ENV !== "test") {
+    console.log("\n-------------------------------------------");
+    console.log("🛠️  [DEV] EMAIL VERIFICATION CODE GENERATED");
+    console.log(`📧 To: ${email}`);
+    console.log(`🔑 Code: ${code}`);
+    console.log("-------------------------------------------\n");
+  }
+
+  let attempts = 0;
+  let lastError: any = null;
+
+  while (attempts < MAX_RETRIES) {
+    attempts++;
+    try {
+      await transporter.sendMail({
+        from: process.env.SMTP_FROM,
+        to: email,
+        subject: "Your verification code - SRM",
+        html: `
+          <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e5e7eb; border-radius: 8px;">
+            <h2 style="color: #4F46E5; margin-bottom: 24px;">Verify your email address</h2>
+            <p style="color: #374151; font-size: 16px; line-height: 1.5;">Use the 6-digit verification code below to confirm your email address. This code expires in 10 minutes.</p>
+            <div style="margin: 32px 0; text-align: center;">
+              <span style="display: inline-block; font-size: 32px; font-weight: 700; letter-spacing: 8px; color: #111827; background: #F3F4F6; padding: 16px 28px; border-radius: 8px;">${code}</span>
+            </div>
+            <p style="color: #6B7280; font-size: 14px;">If you did not create an account, you can safely ignore this email.</p>
+          </div>
+        `,
+      });
+      await prisma.emailLog.create({
+        data: { userId, email, type: "VERIFY_EMAIL", status: "SENT", attempts },
+      });
+      return;
+    } catch (error: any) {
+      lastError = error;
+      if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
+    }
+  }
+
+  try {
+    await prisma.emailLog.create({
+      data: {
+        userId,
+        email,
+        type: "VERIFY_EMAIL",
+        status: "FAILED",
+        attempts,
+        error: String(lastError?.message ?? lastError ?? "Unknown SMTP error").slice(0, 500),
+      },
+    });
+  } catch {
+    // Ignore logging failures
+  }
+
+  throw lastError;
+};
+
 /**
  * BE-03 RESET_PASSWORD email. Sent through the existing SMTP transporter.
  * `language` is passed through for the BE-11 template system; until that exists the body is English.

@@ -114,19 +114,25 @@ export async function loginUser(email: string, password: string) {
   const audit = { email, actorId: null, metadata: { source: "legacy_login" } };
   if (!user) {
     await auditLog({ ...audit, action: "LOGIN_FAILED", reason: "unknown_email" });
-    throw { status: 401, message: "Invalid credentials" };
+    throw { status: 401, code: "INVALID_CREDENTIALS", message: "Invalid credentials" };
   }
 
   const target = { targetType: "user" as const, targetId: user.id, tenantId: user.tenantId, branchId: user.shopId };
-  if (!user.isActive) {
-    await auditLog({ ...audit, ...target, action: "LOGIN_FAILED", reason: "inactive" });
-    throw { status: 401, message: "Invalid credentials" };
-  }
-
   const ok = await verifyPassword(password, user.password);
   if (!ok) {
     await auditLog({ ...audit, ...target, action: "LOGIN_FAILED", reason: "bad_password" });
-    throw { status: 401, message: "Invalid credentials" };
+    throw { status: 401, code: "INVALID_CREDENTIALS", message: "Invalid credentials" };
+  }
+
+  // BE-05: a self-registered account must verify its email first. Only revealed with the right password.
+  if (user.status === "UNVERIFIED") {
+    await auditLog({ ...audit, ...target, action: "LOGIN_FAILED", reason: "EMAIL_NOT_VERIFIED" });
+    throw { status: 403, code: "EMAIL_NOT_VERIFIED", message: "Please verify your email address before signing in" };
+  }
+
+  if (!user.isActive || !user.tenantId) {
+    await auditLog({ ...audit, ...target, action: "LOGIN_FAILED", reason: "inactive" });
+    throw { status: 401, code: "INVALID_CREDENTIALS", message: "Invalid credentials" };
   }
 
   const tokens = await createTokensForUser({
@@ -167,7 +173,7 @@ export async function refreshSession(refreshToken: string) {
   try {
     decoded = verifyRefreshToken(refreshToken);
   } catch {
-    throw { status: 401, message: "Invalid or expired refresh token" };
+    throw { status: 401, code: "SESSION_EXPIRED", message: "Invalid or expired refresh token" };
   }
 
   const tokenHash = sha256Base64Url(refreshToken);
@@ -196,13 +202,16 @@ export async function refreshSession(refreshToken: string) {
   });
 
   if (!stored || stored.tokenHash !== tokenHash || stored.revokedAt || stored.expiresAt < new Date()) {
-    throw { status: 401, message: "Refresh token is no longer valid" };
+    throw { status: 401, code: "SESSION_EXPIRED", message: "Refresh token is no longer valid" };
   }
 
   const user = stored.user;
+  if (user.status === "UNVERIFIED") {
+    throw { status: 403, code: "EMAIL_NOT_VERIFIED", message: "Account is not verified or active" }; // BE-05
+  }
   // Blocked/disabled users must not keep a session alive through refresh.
-  if (!user.isActive || user.status !== "APPROVED") {
-    throw { status: 401, message: "Refresh token is no longer valid" };
+  if (!user.isActive || user.status !== "APPROVED" || !user.tenantId) {
+    throw { status: 401, code: "SESSION_EXPIRED", message: "Refresh token is no longer valid" };
   }
   const tokens = await createTokensForUser(
     {
@@ -286,7 +295,7 @@ export async function getCurrentUser(userId: string) {
   });
 
   if (!user) {
-    throw { status: 404, message: "User not found" };
+    throw { status: 404, code: "USER_NOT_FOUND", message: "User not found" };
   }
 
   return {

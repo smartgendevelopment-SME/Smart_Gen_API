@@ -7,9 +7,17 @@
     "dev": "nodemon --watch . --ext ts --exec \"ts-node -r tsconfig-paths/register index.ts\"",
     "start": "ts-node -r tsconfig-paths/register index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "TS_NODE_TRANSPILE_ONLY=1 node --test --test-concurrency=1 --test-force-exit -r ts-node/register -r tsconfig-paths/register -r ./tests/setup.ts tests/rls/*.test.ts tests/admin/*.test.ts tests/dashboard/*.test.ts tests/audit/*.test.ts",
-    "postinstall": "prisma generate",
+    "pretest": "rm -f reports/contract-hits.jsonl",
+    "test": "TS_NODE_TRANSPILE_ONLY=1 node --test --test-concurrency=1 --test-force-exit -r ts-node/register -r tsconfig-paths/register -r ./tests/setup.ts tests/rls/*.test.ts tests/admin/*.test.ts tests/dashboard/*.test.ts tests/audit/*.test.ts tests/auth/*.spec.ts",
     "test:rls": "TS_NODE_TRANSPILE_ONLY=1 node --test --test-concurrency=1 --test-force-exit -r ts-node/register -r tsconfig-paths/register -r ./tests/setup.ts tests/rls/*.test.ts tests/admin/*.test.ts",
+    "test:core": "TS_NODE_TRANSPILE_ONLY=1 node --test --test-concurrency=1 --test-force-exit -r ts-node/register -r tsconfig-paths/register -r ./tests/setup.ts tests/rls/*.test.ts tests/admin/*.test.ts tests/dashboard/*.test.ts tests/audit/*.test.ts",
+    "pretest:auth": "rm -f reports/contract-hits.jsonl",
+    "test:auth": "TS_NODE_TRANSPILE_ONLY=1 node --test --test-concurrency=1 --test-force-exit -r ts-node/register -r tsconfig-paths/register -r ./tests/setup.ts tests/auth/*.spec.ts",
+    "pretest:auth:coverage": "rm -f reports/contract-hits.jsonl && mkdir -p reports",
+    "test:auth:coverage": "TS_NODE_TRANSPILE_ONLY=1 node --enable-source-maps --test --test-concurrency=1 --test-force-exit --experimental-test-coverage --test-coverage-lines=80 --test-coverage-include='controllers/auth.controller.ts' --test-coverage-include='controllers/register.controller.ts' --test-coverage-include='controllers/registration.controller.ts' --test-coverage-include='controllers/adminRegistration.controller.ts' --test-coverage-include='services/auth/**' --test-coverage-include='services/registration/accountRegistration.service.ts' --test-coverage-include='services/registration/staffRegistration.service.ts' --test-coverage-include='services/registration/adminRegistration.service.ts' --test-coverage-include='middlewares/auth.middleware.ts' --test-coverage-include='middlewares/registrationAuth.middleware.ts' --test-coverage-include='validators/auth/**' --test-coverage-include='utils/authErrors.ts' --test-coverage-include='utils/registrationErrors.ts' --test-coverage-include='utils/passwordPolicy.ts' --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=reports/auth-junit.xml --test-reporter=lcov --test-reporter-destination=reports/auth-lcov.info -r ts-node/register -r tsconfig-paths/register -r ./tests/setup.ts tests/auth/*.spec.ts",
+    "lint:api": "redocly lint docs/api/auth.yaml",
+    "api:types": "openapi-typescript docs/api/auth.yaml -o docs/api/auth.types.ts",
+    "postinstall": "prisma generate",
     "rls:generate": "ts-node -r tsconfig-paths/register rls/generate-policies.ts"
   },
   "repository": {
@@ -27,6 +35,7 @@
     "doc": "docs"
   },
   "devDependencies": {
+    "@redocly/cli": "^2.91.0",
     "@swc/cli": "^0.7.9",
     "@swc/core": "^1.15.8",
     "@types/bcrypt": "^6.0.0",
@@ -41,9 +50,13 @@
     "@types/node-cron": "^3.0.11",
     "@types/nodemailer": "^7.0.11",
     "@types/pg": "^8.16.0",
+    "@types/swagger-ui-express": "^4.1.8",
     "@types/uuid": "^10.0.0",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
     "nodemon": "^3.1.11",
     "nx": "^22.3.3",
+    "openapi-typescript": "^7.13.0",
     "ts-node": "^10.9.2",
     "tsconfig-paths": "^4.2.0",
     "typescript": "^5.9.3"
@@ -72,7 +85,9 @@
     "prisma": "^7.4.1",
     "sharp": "^0.35.6",
     "stripe": "^22.0.2",
+    "swagger-ui-express": "^5.0.1",
     "uuid": "^13.0.0",
+    "yaml": "^2.9.1",
     "zod": "^4.3.6"
   }
 }

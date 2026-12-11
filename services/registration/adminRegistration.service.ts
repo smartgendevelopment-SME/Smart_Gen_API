@@ -24,8 +24,8 @@ async function loadActor(actorId: string): Promise<Actor> {
       select: { id: true, role: true, tenantId: true, shopId: true, isSuperAdmin: true, status: true, isActive: true },
     }),
   );
-  if (!actor || actor.status !== "APPROVED" || !actor.isActive) throw new RegistrationError("NOT_BRANCH_ADMIN");
-  return actor;
+  if (!actor || actor.status !== "APPROVED" || !actor.isActive || !actor.tenantId) throw new RegistrationError("NOT_BRANCH_ADMIN");
+  return { ...actor, tenantId: actor.tenantId };
 }
 
 /** Loads a request the actor may act on: 404 outside their company, 403 outside their branches. */

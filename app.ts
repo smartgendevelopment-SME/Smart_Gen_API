@@ -1,6 +1,8 @@
 import httpLoggerMiddleware from "@/middlewares/httpLogger.middleware";
 import { notFoundMiddleware } from "@/middlewares/notFound.middleware";
 import router from "@/routes/index";
+import docsRouter from "@/routes/docs.routes";
+import { env } from "@/config/env";
 import { requestContextMiddleware, trustProxySetting } from "@/utils/requestContext";
 import compression from "compression";
 import cookieParser from "cookie-parser";
@@ -44,6 +46,9 @@ app.use(compression({ threshold: 2048 }));
 app.set("trust proxy", trustProxySetting());
 app.use(requestContextMiddleware);
 
+
+// BE-12: OpenAPI reference (Swagger UI) for the Auth and Register APIs; off when ENABLE_DOCS=false.
+if (env.ENABLE_DOCS) app.use("/docs", docsRouter);
 
 app.use("/api", router);
 app.use("/v1/api", router);

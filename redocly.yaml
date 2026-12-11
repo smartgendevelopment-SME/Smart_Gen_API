@@ -1,0 +1,5 @@
+# OpenAPI lint for docs/api/*.yaml (BE-12). Run: npm run lint:api
+extends:
+  - recommended
+rules:
+  info-license: off

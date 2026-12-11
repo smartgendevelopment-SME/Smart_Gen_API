@@ -189,13 +189,14 @@ ALTER TABLE "login_attempts" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "password_reset_requests" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "password_history" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "idempotency_keys" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "email_verifications" ENABLE ROW LEVEL SECURITY;
 
 -- 5. Policies. Drop the previous generation first so a narrowed matrix takes effect.
 DO $$
 DECLARE p record;
 BEGIN
   FOR p IN SELECT policyname, tablename FROM pg_policies
-            WHERE schemaname = 'public' AND policyname LIKE 'rls\_%' AND tablename IN ('Customer', 'CustomerNote', 'Device', 'Repair', 'RepairNote', 'RepairTimelineEvent', 'Photo', 'RepairPartsUsed', 'Payment', 'PartsInventory', 'Supplier', 'PurchaseOrder', 'PurchaseOrderItem', 'PurchaseOrderAudit', 'Appointment', 'Task', 'StaffRole', 'Notification', 'ShopSettings', 'invitations', 'user_departments', 'daily_branch_metrics', 'departments', 'business_settings', 'company_setup_steps', 'Tenant', 'Shop', 'User', 'user_branch_roles', 'staff_registration_requests', 'auth_audit_logs', 'notifications', 'admin_audit_logs', 'AuditLog', 'RefreshToken', 'PasswordResetToken', 'EmailVerificationToken', 'EmailLog', 'RegistrationRequest', 'login_attempts', 'password_reset_requests', 'password_history', 'idempotency_keys') LOOP
+            WHERE schemaname = 'public' AND policyname LIKE 'rls\_%' AND tablename IN ('Customer', 'CustomerNote', 'Device', 'Repair', 'RepairNote', 'RepairTimelineEvent', 'Photo', 'RepairPartsUsed', 'Payment', 'PartsInventory', 'Supplier', 'PurchaseOrder', 'PurchaseOrderItem', 'PurchaseOrderAudit', 'Appointment', 'Task', 'StaffRole', 'Notification', 'ShopSettings', 'invitations', 'user_departments', 'daily_branch_metrics', 'departments', 'business_settings', 'company_setup_steps', 'Tenant', 'Shop', 'User', 'user_branch_roles', 'staff_registration_requests', 'auth_audit_logs', 'notifications', 'admin_audit_logs', 'AuditLog', 'RefreshToken', 'PasswordResetToken', 'EmailVerificationToken', 'EmailLog', 'RegistrationRequest', 'login_attempts', 'password_reset_requests', 'password_history', 'idempotency_keys', 'email_verifications') LOOP
     EXECUTE format('DROP POLICY %I ON public.%I', p.policyname, p.tablename);
   END LOOP;
 END $$;

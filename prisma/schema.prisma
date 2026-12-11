@@ -17,7 +17,9 @@ enum UserRole {
 }
 
 enum UserStatus {
-  /// Signed up, has not submitted a registration request yet
+  /// BE-05: signed up, email not verified yet (cannot sign in)
+  UNVERIFIED
+  /// Email verified, has not submitted a registration request yet (BE-07)
   REGISTERED
   PENDING
   APPROVED
@@ -181,7 +183,8 @@ model Shop {
 
 model User {
   id                 String     @id @default(cuid())
-  tenantId           String
+  /// null until a BE-05 sign-up submits a registration request (BE-07) for a company
+  tenantId           String?
   shopId             String?
   fullName           String
   name               String?
@@ -193,6 +196,9 @@ model User {
   specialties        String[]   @default([])
   isActive           Boolean    @default(true)
   isEmailVerified    Boolean    @default(false)
+  /// BE-05: when the 6-digit email code was accepted
+  emailVerifiedAt    DateTime?  @map("email_verified_at")
+  preferredLanguage  String     @default("en") @map("preferred_language")
   /// Account lifecycle used by sign-in. Kept in sync with isActive.
   status             UserStatus @default(APPROVED)
   /// Company owner: can manage every branch of the tenant. Other ADMINs are scoped by user_branch_roles.
@@ -204,13 +210,14 @@ model User {
   createdAt          DateTime   @default(now())
   updatedAt          DateTime   @updatedAt
 
-  tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant                  Tenant?                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   shop                    Shop?                    @relation(fields: [shopId], references: [id], onDelete: SetNull)
   assignedTasks           Task[]                   @relation("AssignedTasks")
   createdTasks            Task[]                   @relation("CreatedTasks")
   repairs                 Repair[]
   refreshTokens           RefreshToken[]
   emailVerificationTokens EmailVerificationToken[]
+  emailVerifications      EmailVerification[]
   passwordResetTokens     PasswordResetToken[]
   emailLogs               EmailLog[]
   passwordHistory         PasswordHistory[]
@@ -864,10 +871,29 @@ model Invitation {
   @@map("invitations")
 }
 
+/// BE-05: 6-digit email verification codes (only the hash is stored; 10-min expiry, max 5 attempts). (hashed, 10-min expiry, max 5 attempts).
+model EmailVerification {
+  id          String    @id @default(cuid())
+  userId      String    @map("user_id")
+  codeHash    String    @map("code_hash")
+  expiresAt   DateTime  @map("expires_at")
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5) @map("max_attempts")
+  isResend    Boolean   @default(false) @map("is_resend")
+  usedAt      DateTime? @map("used_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("email_verifications")
+}
+
 /// Stored result of an idempotent POST, replayed when the same key is sent again.
 model IdempotencyKey {
   id           String   @id @default(cuid())
-  userId       String   @map("user_id")
+  /// Who the key belongs to: the user id (BE-07 requests) or "public" (BE-05 sign-up, no user yet)
+  scope        String
   endpoint     String
   key          String
   requestHash  String   @map("request_hash")
@@ -875,7 +901,7 @@ model IdempotencyKey {
   responseBody Json     @map("response_body")
   createdAt    DateTime @default(now()) @map("created_at")
 
-  @@unique([userId, endpoint, key])
+  @@unique([scope, endpoint, key])
   @@map("idempotency_keys")
 }
 

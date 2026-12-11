@@ -26,7 +26,7 @@ function hashRequest(input: RegistrationRequestInput): string {
 /** Returns the stored response if this key was used before by this user. */
 async function replayIdempotent(userId: string, key: string, requestHash: string): Promise<SubmitResult | null> {
   const stored = await prisma.idempotencyKey.findUnique({
-    where: { userId_endpoint_key: { userId, endpoint: ENDPOINT, key } },
+    where: { scope_endpoint_key: { scope: userId, endpoint: ENDPOINT, key } },
   });
   if (!stored) return null;
   if (stored.requestHash !== requestHash) throw new RegistrationError("IDEMPOTENCY_KEY_MISMATCH");
@@ -57,9 +57,10 @@ export async function submitRegistrationRequest(
   if (!user.isEmailVerified) throw new RegistrationError("EMAIL_NOT_VERIFIED");
   if (user.status === "PENDING" || user.status === "APPROVED") throw new RegistrationError("REQUEST_EXISTS");
 
-  // 3. Branch must belong to the company, and the company must be the user's own.
+  // 3. Branch must belong to the company. A BE-05 sign-up has no company yet and chooses one here;
+  //    an account that already belongs to a company can only ask to join that company.
   const shop =
-    input.company_id === user.tenantId
+    user.tenantId === null || input.company_id === user.tenantId
       ? await prisma.shop.findFirst({
           where: { id: input.branch_id, tenantId: input.company_id, isActive: true },
           select: { id: true, name: true, acceptsStaffRegistrations: true },
@@ -73,7 +74,7 @@ export async function submitRegistrationRequest(
     const approver = await prisma.user.findFirst({
       where: {
         id: input.approver,
-        tenantId: user.tenantId,
+        tenantId: input.company_id,
         status: "APPROVED",
         isActive: true,
         OR: [{ role: "ADMIN" }, { role: "MANAGER", shopId: shop.id }],
@@ -149,7 +150,7 @@ export async function submitRegistrationRequest(
 
       const moved = await tx.user.updateMany({
         where: { id: user.id, status: { in: ["REGISTERED", "REJECTED"] } },
-        data: { status: "PENDING", isActive: false },
+        data: { status: "PENDING", isActive: false, tenantId: input.company_id },
       });
       if (moved.count !== 1) throw new RegistrationError("REQUEST_EXISTS");
 
@@ -162,7 +163,7 @@ export async function submitRegistrationRequest(
           targetType: "registration_request",
           targetId: request.id,
           userId: user.id,
-          tenantId: user.tenantId,
+          tenantId: input.company_id,
           branchId: input.branch_id,
           email: user.email,
           ip: ctx.ip,
@@ -172,7 +173,7 @@ export async function submitRegistrationRequest(
         tx,
       );
       await tx.idempotencyKey.create({
-        data: { userId: user.id, endpoint: ENDPOINT, key: idempotencyKey, requestHash, statusCode: 201, responseBody: result },
+        data: { scope: user.id, endpoint: ENDPOINT, key: idempotencyKey, requestHash, statusCode: 201, responseBody: result },
       });
       return result;
     });
@@ -189,7 +190,7 @@ export async function submitRegistrationRequest(
   // 7. After commit: notify. It may not change the response.
   setImmediate(() => {
     notifyBranchAdmins({
-      tenantId: user.tenantId,
+      tenantId: input.company_id,
       approverId: input.approver,
       requesterName: user.fullName,
       requesterEmail: user.email ?? "",

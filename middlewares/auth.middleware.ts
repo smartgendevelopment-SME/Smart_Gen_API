@@ -7,7 +7,7 @@ import { runAsSystem, runAsUser } from "@/db/rlsContext";
 export async function authenticate(req: Request, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
   if (!header || !header.startsWith("Bearer ")) {
-    return res.status(401).json({ success: false, message: "Authorization header missing or malformed" });
+    return res.status(401).json({ success: false, code: "UNAUTHORIZED", message: "Authorization header missing or malformed" });
   }
 
   const token = header.split(" ")[1];
@@ -16,7 +16,7 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
   try {
     claims = verifyAccessToken(token);
   } catch (error) {
-    return res.status(401).json({ success: false, message: "Invalid or expired token" });
+    return res.status(401).json({ success: false, code: "UNAUTHORIZED", message: "Invalid or expired token" });
   }
 
   // "Sign out everywhere": tokens issued before the user's last password reset are no longer valid.
@@ -25,7 +25,7 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
     const user = await runAsSystem(() =>
       prisma.user.findUnique({ where: { id: claims.sub }, select: { sessionsValidAfter: true } }),
     );
-    if (!user) return res.status(401).json({ success: false, message: "Invalid or expired token" });
+    if (!user) return res.status(401).json({ success: false, code: "UNAUTHORIZED", message: "Invalid or expired token" });
     // iat has 1-second precision: round the cutoff up so a token from the same second as the reset is rejected too.
     const cutoff = user.sessionsValidAfter ? Math.ceil(user.sessionsValidAfter.getTime() / 1000) : 0;
     if (!claims.iat || claims.iat < cutoff) {

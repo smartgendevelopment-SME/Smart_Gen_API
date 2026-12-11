@@ -79,8 +79,7 @@ export const signIn = async (req: Request, res: Response) => {
 export const login = async (req: Request, res: Response) => {
   const { email, password } = req.body as { email?: string; password?: string };
   if (!email || !password) {
-    console.log(`[LoginController] Missing credentials`);
-    return res.status(400).json({ success: false, message: "email and password are required" });
+    return res.status(400).json({ success: false, code: "VALIDATION_ERROR", message: "email and password are required" });
   }
 
   try {
@@ -94,6 +93,7 @@ export const login = async (req: Request, res: Response) => {
   } catch (error: any) {
     return res.status(error.status ?? 500).json({
       success: false,
+      code: error.code ?? "INTERNAL_ERROR",
       message: error.message ?? "Unexpected failure",
     });
   }
@@ -103,7 +103,7 @@ export const refresh = async (req: Request, res: Response) => {
   const fromCookie: string | undefined = req.cookies?.[REFRESH_COOKIE];
   const refreshToken = (req.body as { refreshToken?: string })?.refreshToken ?? fromCookie;
   if (!refreshToken) {
-    return res.status(400).json({ success: false, message: "refreshToken is required" });
+    return res.status(400).json({ success: false, code: "VALIDATION_ERROR", message: "refreshToken is required" });
   }
 
   try {
@@ -119,6 +119,7 @@ export const refresh = async (req: Request, res: Response) => {
   } catch (error: any) {
     return res.status(error.status ?? 500).json({
       success: false,
+      code: error.code ?? "INTERNAL_ERROR",
       message: error.message ?? "Unexpected failure",
     });
   }
@@ -127,7 +128,7 @@ export const refresh = async (req: Request, res: Response) => {
 export const logout = async (req: Request, res: Response) => {
   const refreshToken = (req.body as { refreshToken?: string })?.refreshToken ?? req.cookies?.[REFRESH_COOKIE];
   if (!refreshToken) {
-    return res.status(400).json({ success: false, message: "refreshToken is required" });
+    return res.status(400).json({ success: false, code: "VALIDATION_ERROR", message: "refreshToken is required" });
   }
 
   try {
@@ -137,6 +138,7 @@ export const logout = async (req: Request, res: Response) => {
   } catch (error: any) {
     return res.status(error.status ?? 500).json({
       success: false,
+      code: error.code ?? "INTERNAL_ERROR",
       message: error.message ?? "Unexpected failure",
     });
   }
@@ -144,7 +146,7 @@ export const logout = async (req: Request, res: Response) => {
 
 export const me = async (req: AuthRequest, res: Response) => {
   if (!req.user) {
-    return res.status(401).json({ success: false, message: "Authentication required" });
+    return res.status(401).json({ success: false, code: "UNAUTHORIZED", message: "Authentication required" });
   }
 
   try {
@@ -153,6 +155,7 @@ export const me = async (req: AuthRequest, res: Response) => {
   } catch (error: any) {
     return res.status(error.status ?? 500).json({
       success: false,
+      code: error.code ?? "INTERNAL_ERROR",
       message: error.message ?? "Unexpected failure",
     });
   }
@@ -239,7 +242,7 @@ export const resetPasswordV2 = async (req: Request, res: Response) => {
 export const resetPassword = async (req: Request, res: Response) => {
   const { token, password } = (req.body ?? {}) as { token?: unknown; password?: unknown };
   if (typeof token !== "string" || !token || typeof password !== "string") {
-    return res.status(400).json({ success: false, message: "Token and password are required" });
+    return res.status(400).json({ success: false, code: "VALIDATION_ERROR", message: "Token and password are required" });
   }
   try {
     await resetPasswordWithToken(token, password, { ip: clientIp(req), userAgent: req.get("user-agent") });
@@ -251,7 +254,7 @@ export const resetPassword = async (req: Request, res: Response) => {
 
 export const updateMe = async (req: AuthRequest, res: Response) => {
   if (!req.user) {
-    return res.status(401).json({ success: false, message: "Authentication required" });
+    return res.status(401).json({ success: false, code: "UNAUTHORIZED", message: "Authentication required" });
   }
 
   try {

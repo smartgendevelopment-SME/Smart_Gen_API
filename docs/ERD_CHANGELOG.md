@@ -7,6 +7,30 @@ and `rls/policies.sql`.
 
 ---
 
+## 2026-12-12 · BE-05 Account registration and email verification (merged in BE-12)
+
+Migration: `prisma/migrations/20261212000000_be05_registration_email_verification/migration.sql`
+(BE-05 by Yasiru, rewritten to fit the BE-09 to BE-10 chain and safe to run more than once). Its
+folder name sorts before BE-09: on a database that is already past BE-10, apply it by hand, then
+re-apply `rls/policies.sql`.
+
+### Changed enums and tables
+
+| Object | Change | Notes |
+|---|---|---|
+| `UserStatus` | + `UNVERIFIED` (before REGISTERED) | Self sign-up that has not entered its email code yet. Cannot sign in (403 EMAIL_NOT_VERIFIED). After the code: REGISTERED. |
+| `UserRole` | + `FRONT_DESK` if missing | Already added by BE-07 on most databases. |
+| `User` | tenantId now nullable; + email_verified_at, preferred_language (default `en`) | A BE-05 sign-up has no company until its BE-07 request picks one. Sign-in treats an approved account without a company as ACCOUNT_DISABLED. |
+| `idempotency_keys` | user_id renamed to scope; unique (scope, endpoint, key) | scope is the user id (BE-07 requests) or `public` (BE-05 sign-up, no user yet). |
+
+### New table
+
+| Table | Columns | Keys and rules |
+|---|---|---|
+| `email_verifications` | id, user_id → User (cascade), code_hash, expires_at, attempts, max_attempts (5), is_resend, used_at, created_at | Index (user_id, created_at). The 6-digit code is stored as a sha256 hash only; valid 10 minutes. RLS on, service role only (kind `system` in `rls/role_matrix.json`). |
+
+---
+
 ## 2026-12-16 · BE-10 Audit log for auth events
 
 Migration: `prisma/migrations/20261216120000_auth_audit_log/migration.sql`. Databases built with

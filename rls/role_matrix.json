@@ -63,6 +63,7 @@
     "login_attempts":         { "kind": "system" },
     "password_reset_requests":{ "kind": "system" },
     "password_history":       { "kind": "system" },
-    "idempotency_keys":       { "kind": "system" }
+    "idempotency_keys":       { "kind": "system" },
+    "email_verifications":    { "kind": "system" }
   }
 }

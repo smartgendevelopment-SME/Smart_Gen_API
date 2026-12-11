@@ -25,8 +25,8 @@ function roleToLabel(role: UserRole): string {
     ADMIN: "Admin",
     MANAGER: "Manager",
     TECHNICIAN: "Technician",
-    CUSTOMER: "Customer",
     FRONT_DESK: "Front Desk",
+    CUSTOMER: "Customer",
   };
   return labels[role];
 }
@@ -436,12 +436,13 @@ export const registerStaffService = async (
       email: user.email ?? "",
       role: user.role as JwtRole,
       shopId: user.shopId,
-      tenantId: user.tenantId,
+      tenantId: user.tenantId ?? "",
     });
 
     return {
       staff: {
         ...user,
+        tenantId: user.tenantId ?? "",
         role: user.role as JwtRole,
       },
       access_token: accessToken,
@@ -473,6 +474,7 @@ export const getStaffDashboardContextService = async (
 
   return {
     ...user,
+    tenantId: user.tenantId ?? "",
     role: user.role as JwtRole,
   };
 };

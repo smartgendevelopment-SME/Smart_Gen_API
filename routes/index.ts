@@ -2,6 +2,7 @@ import { Router } from "express";
 import { apiRateLimiter } from "@/middlewares/rateLimit.middleware";
 import { authenticate } from "@/middlewares/auth.middleware";
 import authRouter from "@/routes/auth.routes";
+import registerRouter from "@/routes/register.routes";
 import usersRouter from "@/routes/users.routes";
 import shopsRouter from "@/routes/shops.routes";
 import repairsRouter from "@/routes/repairs.routes";
@@ -25,7 +26,6 @@ import {
   sendVerification as sendShopVerification,
 } from "@/controllers/shop.controller";
 import taskRouter from "@/routes/task.routes";
-import registerRouter from "@/routes/register.routes";
 import adminRegistrationsRouter from "@/routes/adminRegistrations.routes";
 import adminSetupRouter, { filesRouter, invitationsPublicRouter, meRouter } from "@/routes/adminSetup.routes";
 import adminDashboardRouter, { notificationsRouter, searchRouter } from "@/routes/adminDashboard.routes";

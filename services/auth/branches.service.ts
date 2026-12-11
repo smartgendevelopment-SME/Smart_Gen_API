@@ -6,7 +6,7 @@ export type BranchSummary = { id: string; name: string };
 type BranchUser = {
   id: string;
   role: string;
-  tenantId: string;
+  tenantId: string | null;
   shopId: string | null;
   isSuperAdmin: boolean;
 };
@@ -17,6 +17,7 @@ type BranchUser = {
  * Everyone else: shops from user_branch_roles plus their primary shop.
  */
 export async function getUserBranches(user: BranchUser): Promise<BranchSummary[]> {
+  if (!user.tenantId) return []; // BE-05 sign-up that has not joined a company yet
   if (user.isSuperAdmin) {
     return prisma.shop.findMany({
       where: { tenantId: user.tenantId, isActive: true },
@@ -47,6 +48,7 @@ export async function getAdminBranchIds(
   db: Prisma.TransactionClient | typeof prisma = prisma,
 ): Promise<"all" | string[]> {
   if (user.isSuperAdmin) return "all";
+  if (!user.tenantId) return [];
 
   const rows = await db.userBranchRole.findMany({
     where: { userId: user.id, tenantId: user.tenantId, role: "ADMIN" },

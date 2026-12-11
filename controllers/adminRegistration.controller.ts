@@ -24,7 +24,11 @@ const invalid = (errors: ReturnType<typeof zodFieldErrors>) => new RegistrationE
 
 /** GET /v1/admin/registrations */
 export const list = async (req: Request, res: Response) => {
-  const parsed = listRegistrationsQuery.safeParse(req.query);
+  // X-Branch-Id header is an alternative to ?branch_id= (the query parameter wins when both are sent).
+  const headerBranch = req.get("X-Branch-Id")?.trim();
+  const query = { ...(req.query as Record<string, unknown>) };
+  if (query.branch_id === undefined && headerBranch) query.branch_id = headerBranch;
+  const parsed = listRegistrationsQuery.safeParse(query);
   if (!parsed.success) return sendError(res, invalid(zodFieldErrors(parsed.error)), "list");
   try {
     return res.status(200).json(await listRegistrations((req as AuthRequest).user!.id, parsed.data));

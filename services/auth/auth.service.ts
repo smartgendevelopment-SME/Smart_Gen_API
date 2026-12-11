@@ -101,14 +101,22 @@ export async function loginUser(email: string, password: string) {
     throw { status: 401, message: "Invalid credentials" };
   }
 
-  if (!user.isActive) {
-    console.log(`[AuthService] LOGIN FAILED: User is inactive: ${email}`);
-    throw { status: 401, message: "Invalid credentials" };
-  }
-
   const ok = await verifyPassword(password, user.password);
   if (!ok) {
     console.log(`[AuthService] LOGIN FAILED: Password mismatch for user: ${email}`);
+    throw { status: 401, message: "Invalid credentials" };
+  }
+
+  if (!user.isEmailVerified || user.status === "UNVERIFIED") {
+    throw {
+      status: 403,
+      code: "EMAIL_NOT_VERIFIED",
+      message: "Please verify your email address before signing in",
+    };
+  }
+
+  if (!user.isActive || !user.tenantId) {
+    console.log(`[AuthService] LOGIN FAILED: User is inactive: ${email}`);
     throw { status: 401, message: "Invalid credentials" };
   }
 
@@ -183,6 +191,10 @@ export async function refreshSession(refreshToken: string) {
   }
 
   const user = stored.user;
+  if (!user.isEmailVerified || user.status === "UNVERIFIED" || !user.isActive || !user.tenantId) {
+    throw { status: 403, code: "EMAIL_NOT_VERIFIED", message: "Account is not verified or active" };
+  }
+
   const tokens = await createTokensForUser({
     id: user.id,
     email: user.email ?? "",

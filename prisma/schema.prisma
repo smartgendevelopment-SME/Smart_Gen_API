@@ -13,6 +13,20 @@ enum UserRole {
   MANAGER
   TECHNICIAN
   CUSTOMER
+  FRONT_DESK
+}
+
+enum UserStatus {
+  UNVERIFIED
+  PENDING
+  APPROVED
+  REJECTED
+  DISABLED
+}
+
+enum AuthAuditEvent {
+  ACCOUNT_CREATED
+  EMAIL_VERIFIED
 }
 
 enum CustomerType {
@@ -126,31 +140,35 @@ model Shop {
 }
 
 model User {
-  id              String   @id @default(cuid())
-  tenantId        String
-  shopId          String?
-  fullName        String
-  name            String?
-  staffDisplayId  String?
-  email           String?  @unique
-  phone           String?  @unique
-  password        String
-  role            UserRole @default(TECHNICIAN)
-  specialties     String[] @default([])
-  isActive        Boolean  @default(true)
-  isEmailVerified Boolean  @default(false)
-  twoFactorEnabled Boolean @default(false)
-  twoFactorSecret  String?
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
+  id                String     @id @default(cuid())
+  tenantId          String?
+  shopId            String?
+  fullName          String
+  name              String?
+  staffDisplayId    String?
+  email             String?    @unique
+  phone             String?    @unique
+  password          String
+  role              UserRole   @default(TECHNICIAN)
+  specialties       String[]   @default([])
+  isActive          Boolean    @default(true)
+  isEmailVerified   Boolean    @default(false)
+  emailVerifiedAt   DateTime?  @map("email_verified_at")
+  status            UserStatus @default(APPROVED)
+  preferredLanguage String     @default("en") @map("preferred_language")
+  twoFactorEnabled  Boolean    @default(false)
+  twoFactorSecret   String?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
 
-  tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant                  Tenant?                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   shop                    Shop?                    @relation(fields: [shopId], references: [id], onDelete: SetNull)
-  assignedTasks     Task[]   @relation("AssignedTasks")
-  createdTasks      Task[]   @relation("CreatedTasks")
+  assignedTasks           Task[]                   @relation("AssignedTasks")
+  createdTasks            Task[]                   @relation("CreatedTasks")
   repairs                 Repair[]
   refreshTokens           RefreshToken[]
   emailVerificationTokens EmailVerificationToken[]
+  emailVerifications      EmailVerification[]
   passwordResetTokens     PasswordResetToken[]
   emailLogs               EmailLog[]
   repairPartsUsed         RepairPartsUsed[]
@@ -676,4 +694,55 @@ model StaffRole {
   
   @@index([tenantId])
   @@index([shopId])
+}
+
+/// 6-digit email verification OTPs (hashed, 10-min expiry, max 5 attempts).
+model EmailVerification {
+  id          String    @id @default(cuid())
+  userId      String    @map("user_id")
+  codeHash    String    @map("code_hash")
+  expiresAt   DateTime  @map("expires_at")
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5) @map("max_attempts")
+  isResend    Boolean   @default(false) @map("is_resend")
+  usedAt      DateTime? @map("used_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("email_verifications")
+}
+
+/// Stored result of an idempotent POST, replayed when the same key is sent again.
+model IdempotencyKey {
+  id           String   @id @default(cuid())
+  scope        String
+  endpoint     String
+  key          String
+  requestHash  String   @map("request_hash")
+  statusCode   Int      @map("status_code")
+  responseBody Json     @map("response_body")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@unique([scope, endpoint, key])
+  @@map("idempotency_keys")
+}
+
+/// Auth & registration audit trail. Never stores passwords or raw emails (HMAC hash only).
+model AuthAuditLog {
+  id        String         @id @default(cuid())
+  event     AuthAuditEvent
+  userId    String?        @map("user_id")
+  tenantId  String?        @map("tenant_id")
+  emailHash String         @map("email_hash")
+  ip        String?
+  userAgent String?        @map("user_agent")
+  reason    String?
+  createdAt DateTime       @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@index([emailHash])
+  @@index([createdAt])
+  @@map("auth_audit_logs")
 }

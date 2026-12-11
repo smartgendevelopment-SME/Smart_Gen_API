@@ -30,6 +30,7 @@ export const login = async (req: Request, res: Response) => {
   } catch (error: any) {
     return res.status(error.status ?? 500).json({
       success: false,
+      ...(error.code ? { code: error.code } : {}),
       message: error.message ?? "Unexpected failure",
     });
   }

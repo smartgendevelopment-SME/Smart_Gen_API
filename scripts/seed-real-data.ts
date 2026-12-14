@@ -68,7 +68,7 @@ async function main() {
     include: { shop: true },
   });
 
-  if (!user || !user.shopId) {
+  if (!user || !user.shopId || !user.tenantId) {
     console.error("❌ User not found or not linked to a shop.");
     process.exit(1);
   }

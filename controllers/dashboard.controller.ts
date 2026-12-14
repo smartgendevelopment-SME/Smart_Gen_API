@@ -1,4 +1,5 @@
 import { logger } from "@/config/logger.config";
+import { auditLog } from "@/services/audit/auditLog.service";
 import type { AuthRequest } from "@/types/auth.types";
 import { countPendingRepairs, getTodayRepairs, getDashboardAnalytics } from "@/services/dashboard/dashboard.service";
 import type { Request, Response } from "express";
@@ -167,7 +168,7 @@ export const seedDashboardData = async (req: Request, res: Response) => {
       for (const s of staffToSeed) {
         const exists = await prisma.user.findUnique({ where: { email: s.email } });
         if (!exists) {
-          await prisma.user.create({
+          const created = await prisma.user.create({
             data: {
               tenantId,
               shopId,
@@ -179,6 +180,7 @@ export const seedDashboardData = async (req: Request, res: Response) => {
               isActive: true
             }
           });
+          await auditLog({ action: "ACCOUNT_CREATED", targetType: "user", targetId: created.id, tenantId, branchId: shopId, email: s.email, metadata: { source: "dashboard_seed", role: s.role } });
         }
       }
     }

@@ -50,6 +50,8 @@ export function allActors(): Actor[] {
 }
 
 const NOW = "now()";
+/** Timestamps are stored as naive UTC; now() alone gives local time when the session time zone is not UTC. */
+const UTC_NOW = "(now() AT TIME ZONE 'UTC')";
 type Row = Record<string, string | number | boolean | null | { sql: string }>;
 const raw = (sql: string) => ({ sql });
 
@@ -211,9 +213,9 @@ export async function seed(db: Client) {
   await insert(db, "Notification", { id: "rlst_Notification_t1wide", tenantId: T1, shopId: null, message: "company-wide" });
   await insert(db, "AuditLog", { id: "rlst_AuditLog_t1", tenantId: T1, adminId: OWNER_T1.id, flagName: "f", oldVal: false, newVal: true });
   await insert(db, "AuditLog", { id: "rlst_AuditLog_t2", tenantId: T2, adminId: OWNER_T2.id, flagName: "f", oldVal: false, newVal: true });
-  await insert(db, "auth_audit_logs", { id: "rlst_aal_t1", event: "LOGIN_SUCCESS", email_hash: "x", tenant_id: T1, user_id: userId("a", "TECHNICIAN"), branch_id: shopId("a") });
-  await insert(db, "auth_audit_logs", { id: "rlst_aal_t1b", event: "LOGIN_SUCCESS", email_hash: "x", tenant_id: T1, user_id: userId("b", "TECHNICIAN"), branch_id: shopId("b") });
-  await insert(db, "auth_audit_logs", { id: "rlst_aal_t2", event: "LOGIN_SUCCESS", email_hash: "x", tenant_id: T2, user_id: userId("x", "TECHNICIAN"), branch_id: shopId("x") });
+  await insert(db, "auth_audit_logs", { id: "rlst_aal_t1", event: "LOGIN_SUCCESS", created_at: raw(UTC_NOW), email_hash: "x", tenant_id: T1, user_id: userId("a", "TECHNICIAN"), branch_id: shopId("a") });
+  await insert(db, "auth_audit_logs", { id: "rlst_aal_t1b", event: "LOGIN_SUCCESS", created_at: raw(UTC_NOW), email_hash: "x", tenant_id: T1, user_id: userId("b", "TECHNICIAN"), branch_id: shopId("b") });
+  await insert(db, "auth_audit_logs", { id: "rlst_aal_t2", event: "LOGIN_SUCCESS", created_at: raw(UTC_NOW), email_hash: "x", tenant_id: T2, user_id: userId("x", "TECHNICIAN"), branch_id: shopId("x") });
 }
 
 /**

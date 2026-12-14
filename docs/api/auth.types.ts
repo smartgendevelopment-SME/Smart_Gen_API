@@ -230,6 +230,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/companies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Search companies by name (BE-06)
+         * @description Public; no token. Case-insensitive "contains" match on the company name; names that start with
+         *     `q` come first. At most 10 results. Only companies with at least one active branch that accepts
+         *     registrations are returned, so every result can be picked on the registration request screen.
+         *     `%` and `_` are matched literally.
+         *
+         *     Rate limit: 30 requests per minute per IP, shared with the branch list. Successful answers may be
+         *     cached for 60 seconds (`Cache-Control: public, max-age=60`).
+         */
+        get: operations["searchCompanies"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/companies/{id}/branches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Active branches of a company (BE-06)
+         * @description Public; no token. Branches that are active and accept registrations, sorted by name. Closed
+         *     (inactive) branches and branches not accepting registrations are left out. Use the `id` as
+         *     `branch_id` in `POST /v1/register/request`. Same rate limit and caching as the company search.
+         */
+        get: operations["listCompanyBranches"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/register/status": {
         parameters: {
             query?: never;
@@ -356,7 +404,7 @@ export interface components {
          * @description Every error code the Auth and Register APIs return. See each operation for when.
          * @enum {string}
          */
-        ErrorCode: "VALIDATION_ERROR" | "INVALID_CREDENTIALS" | "UNAUTHORIZED" | "SESSION_REVOKED" | "SESSION_EXPIRED" | "REGISTRATION_INCOMPLETE" | "ACCOUNT_PENDING" | "ACCOUNT_REJECTED" | "ACCOUNT_DISABLED" | "EMAIL_NOT_VERIFIED" | "TOO_MANY_ATTEMPTS" | "TOO_MANY_REQUESTS" | "LINK_EXPIRED" | "PASSWORD_POLICY" | "PASSWORD_REUSED" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_MISMATCH" | "INVITE_REQUIRED" | "INVITE_INVALID" | "EMAIL_EXISTS" | "PHONE_EXISTS" | "USER_NOT_FOUND" | "EMAIL_ALREADY_VERIFIED" | "CODE_INVALID" | "CODE_EXPIRED" | "COOLDOWN_ACTIVE" | "FORBIDDEN" | "REGISTRATION_CLOSED" | "BRANCH_NOT_FOUND" | "REQUEST_EXISTS" | "NOT_BRANCH_ADMIN" | "REQUEST_NOT_FOUND" | "INVALID_STATE" | "INTERNAL_ERROR";
+        ErrorCode: "VALIDATION_ERROR" | "INVALID_CREDENTIALS" | "UNAUTHORIZED" | "SESSION_REVOKED" | "SESSION_EXPIRED" | "REGISTRATION_INCOMPLETE" | "ACCOUNT_PENDING" | "ACCOUNT_REJECTED" | "ACCOUNT_DISABLED" | "EMAIL_NOT_VERIFIED" | "TOO_MANY_ATTEMPTS" | "TOO_MANY_REQUESTS" | "LINK_EXPIRED" | "PASSWORD_POLICY" | "PASSWORD_REUSED" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_MISMATCH" | "INVITE_REQUIRED" | "INVITE_INVALID" | "EMAIL_EXISTS" | "PHONE_EXISTS" | "USER_NOT_FOUND" | "EMAIL_ALREADY_VERIFIED" | "CODE_INVALID" | "CODE_EXPIRED" | "COOLDOWN_ACTIVE" | "FORBIDDEN" | "COMPANY_NOT_FOUND" | "REGISTRATION_CLOSED" | "BRANCH_NOT_FOUND" | "REQUEST_EXISTS" | "NOT_BRANCH_ADMIN" | "REQUEST_NOT_FOUND" | "INVALID_STATE" | "INTERNAL_ERROR";
         Error: {
             /** @constant */
             success: false;
@@ -377,6 +425,20 @@ export interface components {
             registration_token?: string;
             /** @description Seconds. */
             registration_token_expires_in?: number;
+        };
+        CompanyLookup: {
+            /** @example cmb1k2x3y0000abcd */
+            id: string;
+            /** @example Lanka Mobile Care */
+            name: string;
+        };
+        BranchLookup: {
+            /** @description Use as branch_id in POST /v1/register/request. */
+            id: string;
+            /** @example Kandy */
+            name: string;
+            /** @example Kandy */
+            city: string | null;
         };
         RetryError: components["schemas"]["Error"] & Record<string, never>;
         Error_VALIDATION_ERROR: components["schemas"]["Error"] & {
@@ -609,6 +671,19 @@ export interface components {
                 };
             };
         };
+        /** @description More than 30 company lookups in a minute from this IP (search and branch list together). */
+        LookupRateLimited: {
+            headers: {
+                "Retry-After": components["headers"]["Retry-After"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["RetryError"] & {
+                    /** @constant */
+                    code?: "TOO_MANY_REQUESTS";
+                };
+            };
+        };
     };
     parameters: {
         /**
@@ -623,6 +698,8 @@ export interface components {
     };
     requestBodies: never;
     headers: {
+        /** @description `public, max-age=60` on success: the answer may be reused for 60 seconds. */
+        "Cache-Control": "public, max-age=60";
         /** @description Seconds to wait before trying again (same as `retry_after_seconds`). */
         "Retry-After": string;
     };
@@ -1316,6 +1393,77 @@ export interface operations {
                     };
                 };
             };
+        };
+    };
+    searchCompanies: {
+        parameters: {
+            query: {
+                /** @description Part of the company name, 2 to 100 characters after trimming. */
+                q: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Matching companies (may be empty). Only `id` and `name`. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["Cache-Control"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompanyLookup"][];
+                };
+            };
+            /** @description `q` missing, shorter than 2 or longer than 100 characters; `errors` names the field `q`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error_VALIDATION_ERROR"];
+                };
+            };
+            429: components["responses"]["LookupRateLimited"];
+        };
+    };
+    listCompanyBranches: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Company id from the search. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Branches the user can register into. Only `id`, `name` and `city`. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["Cache-Control"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BranchLookup"][];
+                };
+            };
+            /** @description Unknown company, or a company with no branch open for registration (same answer for both). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"] & {
+                        /** @constant */
+                        code?: "COMPANY_NOT_FOUND";
+                    };
+                };
+            };
+            429: components["responses"]["LookupRateLimited"];
         };
     };
     getRegistrationStatus: {

@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: Smart Gen API - Auth and Registration
   version: 1.0.0
-  summary: Sign in, sessions, password reset, sign-up, registration requests and their review (BE-02 to BE-08).
+  summary: Sign in, sessions, password reset, sign-up, company lookup, registration requests and their review (BE-02 to BE-08).
   description: |
     Contract for every Auth and Register screen. Responses in this file are checked against the
     real API by the integration tests in `tests/auth/` (CI), so the spec cannot drift from the code.
@@ -11,7 +11,8 @@ info:
     1. `POST /v1/register/account` creates an unverified account and emails a 6-digit code (BE-05).
     2. `POST /v1/register/verify` confirms the email.
     3. `POST /v1/auth/sign-in` returns `403 REGISTRATION_INCOMPLETE` with a short-lived `registration_token`.
-    4. `POST /v1/register/request` (with that token) asks a branch for a role (BE-07).
+    4. `GET /v1/companies?q=` and `GET /v1/companies/{id}/branches` find the company and branch (BE-06, no token).
+     `POST /v1/register/request` (with that token) asks that branch for a role (BE-07).
        `GET /v1/register/status` shows pending / approved / rejected.
     5. A branch admin approves or rejects it with `/v1/admin/registrations` (BE-08).
     6. `POST /v1/auth/sign-in` now returns a session.
@@ -42,6 +43,8 @@ tags:
     description: BE-03 forgot password, BE-04 reset password
   - name: Sign-up
     description: BE-05 account registration and email verification
+  - name: Company lookup
+    description: BE-06 public company search and branch list for the registration screens
   - name: Registration request
     description: BE-07 staff registration request
   - name: Registration review
@@ -610,6 +613,82 @@ paths:
                   - properties:
                       code: { enum: [VALIDATION_ERROR, IDEMPOTENCY_KEY_MISMATCH] }
 
+  /v1/companies:
+    get:
+      tags: [Company lookup]
+      operationId: searchCompanies
+      security: []
+      summary: Search companies by name (BE-06)
+      description: |
+        Public; no token. Case-insensitive "contains" match on the company name; names that start with
+        `q` come first. At most 10 results. Only companies with at least one active branch that accepts
+        registrations are returned, so every result can be picked on the registration request screen.
+        `%` and `_` are matched literally.
+
+        Rate limit: 30 requests per minute per IP, shared with the branch list. Successful answers may be
+        cached for 60 seconds (`Cache-Control: public, max-age=60`).
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Part of the company name, 2 to 100 characters after trimming.
+          schema: { type: string, minLength: 2, maxLength: 100, examples: [Lanka] }
+      responses:
+        "200":
+          description: Matching companies (may be empty). Only `id` and `name`.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/Cache-Control" }
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 10
+                items: { $ref: "#/components/schemas/CompanyLookup" }
+        "422":
+          description: "`q` missing, shorter than 2 or longer than 100 characters; `errors` names the field `q`."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error_VALIDATION_ERROR" }
+        "429": { $ref: "#/components/responses/LookupRateLimited" }
+
+  /v1/companies/{id}/branches:
+    get:
+      tags: [Company lookup]
+      operationId: listCompanyBranches
+      security: []
+      summary: Active branches of a company (BE-06)
+      description: |
+        Public; no token. Branches that are active and accept registrations, sorted by name. Closed
+        (inactive) branches and branches not accepting registrations are left out. Use the `id` as
+        `branch_id` in `POST /v1/register/request`. Same rate limit and caching as the company search.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Company id from the search.
+          schema: { type: string }
+      responses:
+        "200":
+          description: Branches the user can register into. Only `id`, `name` and `city`.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/Cache-Control" }
+          content:
+            application/json:
+              schema:
+                type: array
+                minItems: 1
+                items: { $ref: "#/components/schemas/BranchLookup" }
+        "404":
+          description: Unknown company, or a company with no branch open for registration (same answer for both).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      code: { const: COMPANY_NOT_FOUND }
+        "429": { $ref: "#/components/responses/LookupRateLimited" }
+
   /v1/register/status:
     get:
       tags: [Registration request]
@@ -896,6 +975,9 @@ components:
       schema: { type: string }
 
   headers:
+    Cache-Control:
+      description: "`public, max-age=60` on success: the answer may be reused for 60 seconds."
+      schema: { type: string, const: "public, max-age=60" }
     Retry-After:
       description: Seconds to wait before trying again (same as `retry_after_seconds`).
       schema: { type: string, pattern: "^[0-9]+$" }
@@ -989,6 +1071,17 @@ components:
               - $ref: "#/components/schemas/Error"
               - properties:
                   code: { const: INVALID_STATE }
+    LookupRateLimited:
+      description: More than 30 company lookups in a minute from this IP (search and branch list together).
+      headers:
+        Retry-After: { $ref: "#/components/headers/Retry-After" }
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/RetryError"
+              - properties:
+                  code: { const: TOO_MANY_REQUESTS }
 
   schemas:
     ErrorCode:
@@ -1022,6 +1115,7 @@ components:
         - CODE_EXPIRED
         - COOLDOWN_ACTIVE
         - FORBIDDEN
+        - COMPANY_NOT_FOUND
         - REGISTRATION_CLOSED
         - BRANCH_NOT_FOUND
         - REQUEST_EXISTS
@@ -1054,6 +1148,23 @@ components:
         retry_after_seconds: { type: integer, minimum: 1 }
         registration_token: { type: string, description: "REGISTRATION_INCOMPLETE, ACCOUNT_PENDING, ACCOUNT_REJECTED only." }
         registration_token_expires_in: { type: integer, description: Seconds. }
+
+    CompanyLookup:
+      type: object
+      additionalProperties: false
+      required: [id, name]
+      properties:
+        id: { type: string, examples: [cmb1k2x3y0000abcd] }
+        name: { type: string, examples: [Lanka Mobile Care] }
+
+    BranchLookup:
+      type: object
+      additionalProperties: false
+      required: [id, name, city]
+      properties:
+        id: { type: string, description: "Use as branch_id in POST /v1/register/request." }
+        name: { type: string, examples: [Kandy] }
+        city: { type: [string, "null"], examples: [Kandy] }
 
     RetryError:
       allOf:

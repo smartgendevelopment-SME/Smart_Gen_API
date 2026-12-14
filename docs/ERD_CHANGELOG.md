@@ -7,6 +7,23 @@ and `rls/policies.sql`.
 
 ---
 
+## 2026-12-18 · BE-06 Company and branch lookup
+
+Migration: `prisma/migrations/20261218120000_company_lookup/migration.sql`. Databases built with
+`prisma db push` get the index from `prisma/sql/extra-constraints.sql`.
+
+### New index
+
+| Table | Index | Why |
+|---|---|---|
+| `Tenant` | `Tenant_name_trgm_idx`: GIN on `name gin_trgm_ops` (extension `pg_trgm`) | `GET /api/v1/companies?q=` matches names with `ILIKE '%q%'`, which a btree index can't serve. |
+
+No new columns. Companies have no status column: the lookup treats a company as active when it has at
+least one branch with `isActive` and `acceptsStaffRegistrations` (the same checks as the BE-07
+request). A closed branch is `isActive = false`; branches have no `deleted_at`.
+
+---
+
 ## 2026-12-17 · BE-11 Email templates and delivery
 
 Migration: `prisma/migrations/20261217120000_email_outbox/migration.sql`. Databases built with

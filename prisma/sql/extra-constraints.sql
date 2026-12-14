@@ -51,3 +51,7 @@ ALTER TABLE "email_outbox"
   ADD CONSTRAINT "email_outbox_language_check" CHECK (language IN ('en', 'si', 'ta')),
   ADD CONSTRAINT "email_outbox_attempts_check" CHECK (attempts >= 0),
   ADD CONSTRAINT "email_outbox_payload_cleared_check" CHECK (status IN ('pending', 'sending') OR payload IS NULL);
+
+-- BE-06 company search: trigram index for ILIKE '%q%' on company names.
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX IF NOT EXISTS "Tenant_name_trgm_idx" ON "Tenant" USING gin (name gin_trgm_ops);

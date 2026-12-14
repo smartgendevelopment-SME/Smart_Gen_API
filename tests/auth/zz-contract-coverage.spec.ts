@@ -3,7 +3,7 @@
  *  - every documented response, and every error code each one lists, was returned at least once
  *    by a real request in this run (so the spec has no dead or untested entries);
  *  - every error code in the backend catalogues is documented (no undocumented code reaches the UI);
- *  - every Auth/Register route the app mounts is documented, or explicitly out of scope.
+ *  - every Auth/Register/company lookup route the app mounts is documented, or explicitly out of scope.
  */
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
@@ -54,11 +54,12 @@ describe("OpenAPI contract coverage", () => {
     assert.deepEqual(undocumented, []);
   });
 
-  test("every Auth and Register route the app mounts is documented", async () => {
+  test("every Auth, Register and company lookup route the app mounts is documented", async () => {
     const routers: Array<[string, any]> = [
       ["/v1/auth", (await import("@/routes/auth.routes")).default],
       ["/v1/register", (await import("@/routes/register.routes")).default],
       ["/v1/admin/registrations", (await import("@/routes/adminRegistrations.routes")).default],
+      ["/v1/companies", (await import("@/routes/companies.routes")).default],
     ];
     const undocumented: string[] = [];
     for (const [prefix, router] of routers) {

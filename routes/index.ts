@@ -30,6 +30,7 @@ import adminRegistrationsRouter from "@/routes/adminRegistrations.routes";
 import adminSetupRouter, { filesRouter, invitationsPublicRouter, meRouter } from "@/routes/adminSetup.routes";
 import adminDashboardRouter, { notificationsRouter, searchRouter } from "@/routes/adminDashboard.routes";
 import auditLogRouter from "@/routes/auditLog.routes";
+import companiesRouter from "@/routes/companies.routes";
 
 const router = Router();
 
@@ -42,6 +43,7 @@ router.get("/health", (_req, res) => {
 // Public routes
 router.use("/v1/auth", authRouter);
 router.use("/v1/register", registerRouter); // registration token, not access token
+router.use("/v1/companies", companiesRouter); // BE-06 public company and branch lookup
 router.get("/v1/users/verify-email", verifyEmail);
 router.use("/v1/onboarding", onboardingRouter);
 // Must come before /v1/admin: that router is public, this one requires a branch admin.

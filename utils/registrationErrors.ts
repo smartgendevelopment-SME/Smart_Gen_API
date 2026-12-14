@@ -12,6 +12,8 @@ export const REGISTRATION_ERRORS = {
   INVITE_INVALID: { status: 403, message: "Invitation is invalid, expired or already used" },
   REGISTRATION_CLOSED: { status: 403, message: "This branch is not accepting registrations" },
   BRANCH_NOT_FOUND: { status: 404, message: "Branch not found for this company" },
+  // BE-06 company lookup
+  COMPANY_NOT_FOUND: { status: 404, message: "Company not found" },
   REQUEST_EXISTS: { status: 409, message: "You already have a pending or approved registration request" },
   // BE-05 sign-up and email verification
   USER_NOT_FOUND: { status: 404, message: "User not found" },

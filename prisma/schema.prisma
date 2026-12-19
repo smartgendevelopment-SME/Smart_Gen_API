@@ -100,6 +100,7 @@ model Tenant {
   name      String
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  branchRoles UserBranchRole[]
 
   shops Shop[]
   users User[]
@@ -144,6 +145,7 @@ model Shop {
   purchaseOrders PurchaseOrder[]
   settings       ShopSettings?
   appointments   Appointment[]
+  branchRoles    UserBranchRole[]
   tasks          Task[]
   staffRoles     StaffRole[]
   
@@ -182,6 +184,8 @@ model User {
   emailVerificationTokens EmailVerificationToken[]
   passwordResetTokens     PasswordResetToken[]
   emailLogs               EmailLog[]
+  branchRoles             UserBranchRole[] @relation("BranchRoleUser")
+  branchRolesGranted      UserBranchRole[] @relation("BranchRoleGrantedBy")
   repairPartsUsed         RepairPartsUsed[]
   appointments            Appointment[] @relation("TechnicianAppointments")
   repairNotes             RepairNote[]
@@ -814,8 +818,14 @@ model UserBranchRole {
   grantedById String?  @map("granted_by_id")
   grantedAt   DateTime @default(now()) @map("granted_at")
 
+  user      User   @relation("BranchRoleUser", fields: [userId], references: [id], onDelete: Cascade)
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  shop      Shop   @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  grantedBy User?  @relation("BranchRoleGrantedBy", fields: [grantedById], references: [id], onDelete: SetNull)
+
   @@unique([userId, shopId])
   @@index([shopId, role])
   @@index([tenantId])
+  @@index([grantedById])
   @@map("user_branch_roles")
 }

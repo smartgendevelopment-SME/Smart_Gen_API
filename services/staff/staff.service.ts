@@ -15,6 +15,7 @@ import type { UserRole } from "@prisma/client";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
 import type { CreateStaffInput, UpdateStaffInput } from "@/validators/staff/staff.validator";
+import { assertNoPendingRequest, rejectPendingRequestOnDisable } from "@/services/registration/requestSync.service";
 
 const BCRYPT_ROUNDS = 12;
 const STAFF_SIGNATURE_TTL_MS = 5 * 60 * 1000;
@@ -259,9 +260,14 @@ export const updateStaffMember = async (
   if (passwordHash !== undefined) updateData.password = passwordHash;
 
   try {
-    await prisma.user.update({
-      where: { id: targetId },
-      data: updateData as any,
+    await prisma.$transaction(async (tx) => {
+      // A pending registration request is decided in registration review, not here (PR #3).
+      if (data.isActive === true) await assertNoPendingRequest(tx, targetId);
+      if (data.isActive === false) await rejectPendingRequestOnDisable(tx, targetId, actorUserId);
+      await tx.user.update({
+        where: { id: targetId },
+        data: updateData as any,
+      });
     });
   } catch (error: any) {
     if (error.code === "P2002") {
@@ -294,9 +300,12 @@ export const deactivateStaffMember = async (
   }
 
   try {
-    await prisma.user.update({
-      where: { id: targetId },
-      data: { isActive: false, status: "DISABLED" },
+    await prisma.$transaction(async (tx) => {
+      await rejectPendingRequestOnDisable(tx, targetId, actorUserId);
+      await tx.user.update({
+        where: { id: targetId },
+        data: { isActive: false, status: "DISABLED" },
+      });
     });
   } catch (error: any) {
     if (error.code === "P2025") {

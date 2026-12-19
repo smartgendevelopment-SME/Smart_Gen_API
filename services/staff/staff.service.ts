@@ -208,6 +208,7 @@ export const createStaffMember = async (
         fullName: data.name,
         phone: data.phone?.trim() ? data.phone.trim() : null,
         staffDisplayId,
+        status: "APPROVED",
       } as any,
     });
   } catch (error: any) {
@@ -396,6 +397,7 @@ export const registerStaffService = async (
         tenantId: shop.tenantId,
         shopId: shop.id,
         isActive: true,
+        status: "APPROVED",
       } as any,
       select: {
         id: true,

@@ -41,6 +41,7 @@ export const createTenantUser = async (
         fullName: data.fullName ?? data.email,
         password: passwordHash,
         role: data.role,
+        status: "APPROVED",
         tenantId,
         shopId: data.shopId,
       },

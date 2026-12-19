@@ -176,7 +176,8 @@ export const seedDashboardData = async (req: Request, res: Response) => {
               email: s.email,
               password: await require("bcrypt").hash("Password123!", 12),
               role: s.role as any,
-              isActive: true
+              isActive: true,
+              status: "APPROVED"
             }
           });
         }

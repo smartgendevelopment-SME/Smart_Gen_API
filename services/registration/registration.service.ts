@@ -149,6 +149,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
           email: data.owner.email.toLowerCase(),
           password: hashedPassword,
           role: "ADMIN",
+          status: "APPROVED",
           isEmailVerified: true,
           isActive: true
         }

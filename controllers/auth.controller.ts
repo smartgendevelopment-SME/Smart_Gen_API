@@ -239,7 +239,7 @@ export const resetPasswordV2 = async (req: Request, res: Response) => {
 export const resetPassword = async (req: Request, res: Response) => {
   const { token, password } = (req.body ?? {}) as { token?: unknown; password?: unknown };
   if (typeof token !== "string" || !token || typeof password !== "string") {
-    return res.status(400).json({ success: false, message: "Token and password are required" });
+    return res.status(422).json({ success: false, code: "VALIDATION_ERROR", message: "Token and password are required" });
   }
   try {
     await resetPasswordWithToken(token, password, { ip: clientIp(req), userAgent: req.get("user-agent") });

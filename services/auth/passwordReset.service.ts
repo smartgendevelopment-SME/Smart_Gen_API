@@ -160,7 +160,7 @@ async function issueResetToken(email: string, emailHash: string, ctx: { ip: stri
 export type ResetErrorCode = "VALIDATION_ERROR" | "LINK_EXPIRED" | "PASSWORD_POLICY" | "PASSWORD_REUSED";
 
 const RESET_ERRORS: Record<ResetErrorCode, { status: number; message: string }> = {
-  VALIDATION_ERROR: { status: 400, message: "token and new_password are required" },
+  VALIDATION_ERROR: { status: 422, message: "token and new_password are required" },
   LINK_EXPIRED: { status: 410, message: "This reset link has expired or was already used. Please request a new one." },
   PASSWORD_POLICY: { status: 422, message: "Password does not meet the requirements" },
   PASSWORD_REUSED: { status: 422, message: "You can't reuse one of your last 5 passwords" },
@@ -188,12 +188,19 @@ export function maskEmail(email: string): string {
   return `${masked}@${domain}`;
 }
 
+/**
+ * An account may finish a reset only while it is not rejected or disabled (PR #5 review): a user
+ * disabled after the link was sent can't use it. Same 410 as an expired link, so nothing is revealed.
+ */
+const RESETTABLE_ACCOUNT_SQL = `u.status::text IN ('APPROVED', 'PENDING', 'REGISTERED') AND NOT (u.status = 'APPROVED' AND u."isActive" = false)`;
+
 /** Usable token = known hash, not used, not expired. Unknown, used and expired all look the same (410). */
 export async function validateResetToken(token: string): Promise<{ email_masked: string }> {
   if (!token) throw new ResetError("LINK_EXPIRED");
   const rows = await prisma.$queryRawUnsafe<Array<{ email: string | null }>>(
     `SELECT u.email FROM "PasswordResetToken" t JOIN "User" u ON u.id = t."userId"
-      WHERE t."tokenHash" = $1 AND t."usedAt" IS NULL AND t."expiresAt" > ${NOW_UTC}`,
+      WHERE t."tokenHash" = $1 AND t."usedAt" IS NULL AND t."expiresAt" > ${NOW_UTC}
+        AND ${RESETTABLE_ACCOUNT_SQL}`,
     hashResetToken(token),
   );
   if (!rows[0]?.email) throw new ResetError("LINK_EXPIRED");
@@ -227,6 +234,12 @@ export async function resetPassword(
       const failed = checkPasswordPolicy(newPassword);
       if (failed.length) throw new ResetError("PASSWORD_POLICY", { failed_rules: failed });
 
+      // Account state is checked here, inside the transaction, not only when the email was sent.
+      const allowed = await tx.$queryRawUnsafe<Array<{ id: string }>>(
+        `SELECT u.id FROM "User" u WHERE u.id = $1 AND ${RESETTABLE_ACCOUNT_SQL} FOR UPDATE`,
+        row.userId,
+      );
+      if (allowed.length === 0) throw new ResetError("LINK_EXPIRED");
       const account = await tx.user.findUnique({
         where: { id: row.userId },
         select: { id: true, email: true, fullName: true, tenantId: true, password: true },
@@ -264,6 +277,8 @@ export async function resetPassword(
       });
       await tx.passwordResetToken.updateMany({ where: { userId: account.id, usedAt: null }, data: { usedAt: now } });
       await tx.refreshToken.updateMany({ where: { userId: account.id, revokedAt: null }, data: { revokedAt: now } });
+      // The new password works at once: any sign-in lockout for this email is lifted.
+      if (account.email) await tx.loginAttempt.deleteMany({ where: { emailHash: hashEmail(account.email.toLowerCase()) } });
 
       await tx.authAuditLog.create({
         data: {

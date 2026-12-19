@@ -36,7 +36,8 @@ export interface RegisterStaffResponseDto {
     isActive: boolean;
     createdAt: Date;
   };
-  access_token: string;
+  /** No access token: the account waits for a shop admin to activate it. */
+  status: "PENDING_APPROVAL";
 }
 
 export interface StaffDashboardContextDto {

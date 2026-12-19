@@ -158,10 +158,12 @@ export const seedDashboardData = async (req: Request, res: Response) => {
 
     // Seed specific staff members if needed
     if (technicians.length < 3) {
+      // Demo technicians only (never an admin). Nobody can sign in as them: the password is random and
+      // never stored anywhere readable, and the .invalid addresses can't receive a password-reset email.
+      const shopTag = String(shopId).toLowerCase().replace(/[^a-z0-9]/g, "");
       const staffToSeed = [
-        { name: "Amara Pathirana", email: "amara.tech@servicepro.lk", role: "TECHNICIAN" },
-        { name: "Saman Rathnayake", email: "saman.r@servicepro.lk", role: "TECHNICIAN" },
-        { name: "Suresh", email: "suresh.admin@servicepro.lk", role: "ADMIN" }
+        { name: "Amara Pathirana", email: `amara.tech.${shopTag}@demo.invalid` },
+        { name: "Saman Rathnayake", email: `saman.r.${shopTag}@demo.invalid` },
       ];
 
       for (const s of staffToSeed) {
@@ -174,8 +176,8 @@ export const seedDashboardData = async (req: Request, res: Response) => {
               name: s.name,
               fullName: s.name,
               email: s.email,
-              password: await require("bcrypt").hash("Password123!", 12),
-              role: s.role as any,
+              password: await require("bcrypt").hash(require("crypto").randomBytes(32).toString("hex"), 12),
+              role: "TECHNICIAN",
               isActive: true
             }
           });
@@ -247,6 +249,7 @@ export const seedDashboardData = async (req: Request, res: Response) => {
         await prisma.payment.create({
           data: {
             tenantId,
+            shopId,
             repairId: repair.id,
             customerId: customer.id,
             paymentMethod: "CASH",
@@ -266,7 +269,6 @@ export const seedDashboardData = async (req: Request, res: Response) => {
     return res.status(500).json({
       success: false,
       message: "Unable to seed data",
-      error: error.message
     });
   }
 };

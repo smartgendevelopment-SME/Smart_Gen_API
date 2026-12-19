@@ -177,7 +177,8 @@ export const createInitialAdmin = async (req: Request, res: Response) => {
 export const forgotPassword = async (req: Request, res: Response) => {
   const email = (req.body as { email?: unknown })?.email;
   if (typeof email !== "string" || !email.trim() || email.length > 320) {
-    return res.status(400).json({ success: false, code: "VALIDATION_ERROR", message: "email is required" });
+    // 422 like every other validation error (PR #5 review).
+    return res.status(422).json({ success: false, code: "VALIDATION_ERROR", message: "email is required" });
   }
 
   try {
@@ -215,9 +216,12 @@ export const resetPassword = async (req: Request, res: Response) => {
       message: "Password has been reset successfully",
     });
   } catch (error: any) {
-    return res.status(error.status ?? 500).json({
+    // Service errors are plain { status, message, code? } objects; anything else is a 500.
+    const status = typeof error?.status === "number" ? error.status : 500;
+    return res.status(status).json({
       success: false,
-      message: error.message ?? "Failed to reset password",
+      ...(error?.code ? { code: error.code } : {}),
+      message: status === 500 ? "Failed to reset password" : error.message,
     });
   }
 };

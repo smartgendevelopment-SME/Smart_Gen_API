@@ -40,7 +40,9 @@ export async function requestPasswordReset(rawEmail: string, ctx: { ip: string; 
   const emailHash = hashEmail(email);
 
   await prisma.$transaction(async (tx) => {
-    // Serialise requests for the same email, so two parallel requests can't both pass the cooldown.
+    // Serialise requests per IP and per email, so parallel requests can't all pass the cooldown or
+    // the hourly IP limit (PR #5 review). Always IP first, then email: one order, no deadlocks.
+    await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `pwreset-ip:${ctx.ip}`);
     await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `pwreset:${emailHash}`);
 
     const [limits] = await tx.$queryRawUnsafe<
@@ -55,13 +57,13 @@ export async function requestPasswordReset(rawEmail: string, ctx: { ip: string; 
          (SELECT CEIL(EXTRACT(EPOCH FROM (min(created_at) + interval '24 hours' - ${NOW_UTC})))::int
             FROM (SELECT created_at FROM password_reset_requests
                    WHERE email_hash = $1 AND created_at > ${NOW_UTC} - interval '24 hours'
-                   ORDER BY created_at DESC LIMIT $4) recent) AS day_retry,
+                   ORDER BY created_at DESC LIMIT $4::int) recent) AS day_retry,
          (SELECT count(*)::int FROM password_reset_requests
            WHERE ip = $2 AND created_at > ${NOW_UTC} - interval '1 hour') AS ip_count,
          (SELECT CEIL(EXTRACT(EPOCH FROM (min(created_at) + interval '1 hour' - ${NOW_UTC})))::int
             FROM (SELECT created_at FROM password_reset_requests
                    WHERE ip = $2 AND created_at > ${NOW_UTC} - interval '1 hour'
-                   ORDER BY created_at DESC LIMIT $5) recent) AS ip_retry`,
+                   ORDER BY created_at DESC LIMIT $5::int) recent) AS ip_retry`,
       emailHash,
       ctx.ip,
       RESET_COOLDOWN_SECONDS,
@@ -154,15 +156,36 @@ async function issueResetToken(email: string, emailHash: string, ctx: { ip: stri
   }).catch((e) => logger.warn({ err: e?.message, userId: user.id }, "[PasswordReset] email failed"));
 }
 
+/** Request rows are needed for 24 hours (limits); kept 30 days for investigating abuse, then deleted. */
+export const RESET_REQUEST_RETENTION_DAYS = 30;
+
+/** Deletes old password_reset_requests rows (they hold the raw client IP). Run daily (jobs/authCleanup.job.ts). */
+export async function purgeOldResetRequests(): Promise<number> {
+  return prisma.$executeRawUnsafe(
+    `DELETE FROM password_reset_requests WHERE created_at < ${NOW_UTC} - ($1::int * interval '1 day')`,
+    RESET_REQUEST_RETENTION_DAYS,
+  );
+}
+
+const INVALID_TOKEN = { status: 400, message: "Invalid or expired reset token" };
+const PASSWORD_MIN_LENGTH = 8;
+/** bcrypt ignores everything after 72 bytes, so a longer password would be silently truncated. */
+const PASSWORD_MAX_BYTES = 72;
+
 /**
  * Sets a new password from a reset token. Single use: the token is claimed with a conditional
- * update, so two parallel calls can't both succeed.
+ * update, so two parallel calls can't both succeed. Inside the same transaction (PR #5 review):
+ *  - the account is checked again: a user disabled or rejected after the link was sent can't use it;
+ *  - every refresh token of the user is revoked, so a stolen session ends with the reset;
+ *  - the user's sign-in lockout rows are cleared, so the new password works at once.
  */
 export async function completePasswordReset(token: string, newPassword: string): Promise<void> {
-  const stored = await prisma.passwordResetToken.findUnique({ where: { tokenHash: hashResetToken(token) } });
-  if (!stored || stored.usedAt || stored.expiresAt < new Date()) {
-    throw { status: 400, message: "Invalid or expired reset token" };
+  if (newPassword.length < PASSWORD_MIN_LENGTH || Buffer.byteLength(newPassword, "utf8") > PASSWORD_MAX_BYTES) {
+    throw { status: 422, code: "PASSWORD_POLICY", message: `Password must be ${PASSWORD_MIN_LENGTH} to ${PASSWORD_MAX_BYTES} bytes long` };
   }
+
+  const stored = await prisma.passwordResetToken.findUnique({ where: { tokenHash: hashResetToken(token) } });
+  if (!stored || stored.usedAt || stored.expiresAt < new Date()) throw INVALID_TOKEN;
 
   const passwordHash = await bcrypt.hash(newPassword, 12);
   await prisma.$transaction(async (tx) => {
@@ -170,7 +193,19 @@ export async function completePasswordReset(token: string, newPassword: string):
       where: { id: stored.id, usedAt: null },
       data: { usedAt: new Date() },
     });
-    if (claimed.count !== 1) throw { status: 400, message: "Invalid or expired reset token" };
-    await tx.user.update({ where: { id: stored.userId }, data: { password: passwordHash } });
+    if (claimed.count !== 1) throw INVALID_TOKEN;
+
+    const user = await tx.user.findUnique({
+      where: { id: stored.userId },
+      select: { id: true, email: true, status: true, isActive: true },
+    });
+    const usable =
+      user && ELIGIBLE_STATUSES.includes(user.status) && !(user.status === "APPROVED" && !user.isActive);
+    if (!user || !usable) throw INVALID_TOKEN;
+
+    const now = new Date();
+    await tx.user.update({ where: { id: user.id }, data: { password: passwordHash } });
+    await tx.refreshToken.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: now } });
+    if (user.email) await tx.loginAttempt.deleteMany({ where: { emailHash: hashEmail(normaliseEmail(user.email)) } });
   });
 }

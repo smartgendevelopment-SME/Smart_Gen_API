@@ -26,11 +26,29 @@ export const approveRegistration = async (req: Request, res: Response) => {
   }
 };
 
+/** Sign-up data holds the owner's password until the shop is created: never send it back. */
+function redactSecrets(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactSecrets);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .filter(([key]) => !/password/i.test(key))
+        .map(([key, v]) => [key, redactSecrets(v)]),
+    );
+  }
+  return value;
+}
+
+const withoutSecrets = <T extends { fullData?: unknown }>(request: T): T => ({
+  ...request,
+  fullData: redactSecrets(request.fullData),
+});
+
 export const getStatus = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const result = await registrationService.getRegistrationRequestStatus(id as string);
-    return res.json(result);
+    return res.json(withoutSecrets(result));
   } catch (error: any) {
     return res.status(error.status || 500).json({ message: error.message || "Internal server error" });
   }
@@ -40,7 +58,7 @@ export const listRequests = async (req: Request, res: Response) => {
   try {
     const { status } = req.query;
     const result = await registrationService.getAllRegistrationRequests(status as string);
-    return res.json({ success: true, data: result });
+    return res.json({ success: true, data: result.map(withoutSecrets) });
   } catch (error: any) {
     return res.status(error.status || 500).json({ message: error.message || "Internal server error" });
   }

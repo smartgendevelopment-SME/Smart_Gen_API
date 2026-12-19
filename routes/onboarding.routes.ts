@@ -1,9 +1,12 @@
 import { Router } from "express";
 import * as onboardingController from "@/controllers/onboarding.controller";
+import { authenticate } from "@/middlewares/auth.middleware";
+import { requirePlatformAdmin } from "@/middlewares/platformAdmin.middleware";
 
 const router = Router();
 
-router.get("/requests", onboardingController.listRequests);
+// Every company's onboarding requests: signed-in platform operators only.
+router.get("/requests", authenticate, requirePlatformAdmin, onboardingController.listRequests);
 router.post("/request", onboardingController.requestRegistration);
 router.post("/approve/:token", onboardingController.approveRegistration);
 router.get("/status/:id", onboardingController.getStatus);

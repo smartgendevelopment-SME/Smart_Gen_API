@@ -64,12 +64,12 @@ export const registerStaff = async (req: Request, res: Response) => {
       request_timestamp: req.header("x-request-timestamp"),
     });
 
-    return res.status(200).json({
+    return res.status(202).json({
       success: true,
-      message: "Staff registered successfully",
+      message: "Registration received. A shop admin must approve your account before you can sign in.",
       data: {
         staff: result.staff,
-        access_token: result.access_token,
+        status: result.status,
       },
     });
   } catch (error: any) {

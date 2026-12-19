@@ -10,7 +10,7 @@ import type {
 } from "@/types/dto/staff.dto";
 import { STAFF_ASSIGNABLE_ROLES } from "@/types/staff.types";
 import { ApiError } from "@/utils/common.util";
-import { signAccessToken, type JwtRole } from "@/utils/jwt.util";
+import type { JwtRole } from "@/utils/jwt.util";
 import type { UserRole } from "@prisma/client";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
@@ -392,7 +392,9 @@ export const registerStaffService = async (
         role: payload.role,
         tenantId: shop.tenantId,
         shopId: shop.id,
-        isActive: true,
+        // Self-registration never grants access on its own: the account stays inactive (sign-in
+        // refuses it) until a shop admin reviews it and activates it from the staff screen.
+        isActive: false,
       } as any,
       select: {
         id: true,
@@ -407,20 +409,12 @@ export const registerStaffService = async (
       },
     });
 
-    const accessToken = signAccessToken({
-      sub: user.id,
-      email: user.email ?? "",
-      role: user.role as JwtRole,
-      shopId: user.shopId,
-      tenantId: user.tenantId,
-    });
-
     return {
       staff: {
         ...user,
         role: user.role as JwtRole,
       },
-      access_token: accessToken,
+      status: "PENDING_APPROVAL",
     };
   } catch (error) {
     throw normalizeError(error);

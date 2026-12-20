@@ -4,6 +4,7 @@ import { prisma } from "@/db/prisma";
 import { AuthError, type AuthErrorCode } from "@/utils/authErrors";
 import { createTokensForUser, SIGN_IN_ACCESS_TTL_SECONDS } from "@/services/auth/auth.service";
 import { getUserBranches, type BranchSummary } from "@/services/auth/branches.service";
+import { signRegistrationToken, REGISTRATION_TOKEN_TTL_SECONDS } from "@/utils/jwt.util";
 import { logAuthEvent } from "@/services/auth/authAudit.service";
 import {
   clearFailedAttempts,
@@ -97,6 +98,13 @@ export async function signIn(
   if (blocked) {
     await releaseAttempt(emailHash, ctx.ip);
     await logAuthEvent({ ...audit, event: "LOGIN_FAILED", userId: user.id, tenantId: user.tenantId, reason: blocked });
+    // Users still in the registration flow get a token that only works on /register/* (BE-07).
+    if (REGISTRATION_FLOW_CODES.includes(blocked)) {
+      throw new AuthError(blocked, {
+        registration_token: signRegistrationToken(user.id),
+        registration_token_expires_in: REGISTRATION_TOKEN_TTL_SECONDS,
+      });
+    }
     throw new AuthError(blocked);
   }
 
@@ -135,12 +143,15 @@ export async function signIn(
   };
 }
 
+const REGISTRATION_FLOW_CODES: AuthErrorCode[] = ["REGISTRATION_INCOMPLETE", "ACCOUNT_PENDING", "ACCOUNT_REJECTED"];
+
 function accountBlockReason(user: {
   status: string;
   isActive: boolean;
   isEmailVerified: boolean;
   _count: { emailVerificationTokens: number };
 }): AuthErrorCode | null {
+  if (user.status === "REGISTERED") return "REGISTRATION_INCOMPLETE";
   if (user.status === "PENDING") return "ACCOUNT_PENDING";
   if (user.status === "REJECTED") return "ACCOUNT_REJECTED";
   if (user.status === "DISABLED" || !user.isActive) return "ACCOUNT_DISABLED";

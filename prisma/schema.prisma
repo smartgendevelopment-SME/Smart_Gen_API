@@ -13,9 +13,12 @@ enum UserRole {
   MANAGER
   TECHNICIAN
   CUSTOMER
+  FRONT_DESK
 }
 
 enum UserStatus {
+  /// Signed up, has not submitted a registration request yet
+  REGISTERED
   PENDING
   APPROVED
   REJECTED
@@ -26,6 +29,13 @@ enum AuthAuditEvent {
   LOGIN_SUCCESS
   LOGIN_FAILED
   LOGIN_LOCKED
+  REGISTRATION_SUBMITTED
+}
+
+enum StaffRegistrationStatus {
+  PENDING
+  APPROVED
+  REJECTED
 }
 
 enum CustomerType {
@@ -91,6 +101,9 @@ model Tenant {
 
   shops Shop[]
   users User[]
+
+  staffRegistrationRequests StaffRegistrationRequest[]
+  invitations               Invitation[]
 }
 
 model Shop {
@@ -134,7 +147,10 @@ model Shop {
   appointments   Appointment[]
   tasks          Task[]
   staffRoles     StaffRole[]
-  
+
+  staffRegistrationRequests StaffRegistrationRequest[]
+  invitations               Invitation[]
+
   @@index([tenantId])
 }
 
@@ -173,6 +189,13 @@ model User {
   repairNotes             RepairNote[]
   customerNotes           CustomerNote[]
   poAudits                PurchaseOrderAudit[]
+
+  // BE-07 registration requests and invitations (foreign keys, PR #3 review)
+  staffRegistrationRequest StaffRegistrationRequest?  @relation("StaffRequestUser")
+  staffRequestsToApprove   StaffRegistrationRequest[] @relation("StaffRequestApprover")
+  staffRequestsReviewed    StaffRegistrationRequest[] @relation("StaffRequestReviewer")
+  invitationsUsed          Invitation[]               @relation("InvitationUsedBy")
+  invitationsCreated       Invitation[]               @relation("InvitationCreatedBy")
 
   @@index([tenantId])
   @@index([shopId])
@@ -725,4 +748,84 @@ model AuthAuditLog {
   @@index([emailHash])
   @@index([createdAt])
   @@map("auth_audit_logs")
+}
+
+/// BE-07: a user's request to join a branch with a role. One row per user; a rejected
+/// request is reused (set back to PENDING) when the user resubmits.
+model StaffRegistrationRequest {
+  id                String                  @id @default(cuid())
+  userId            String                  @unique @map("user_id")
+  tenantId          String                  @map("tenant_id")
+  shopId            String                  @map("shop_id")
+  role              UserRole
+  jobTitle          String                  @map("job_title")
+  employeeId        String?                 @map("employee_id")
+  approverId        String?                 @map("approver_id")
+  noteToAdmin       String?                 @map("note_to_admin")
+  preferredLanguage String                  @default("en") @map("preferred_language")
+  posEnabled        Boolean                 @default(false) @map("pos_enabled")
+  invitationId      String?                 @map("invitation_id")
+  status            StaffRegistrationStatus @default(PENDING)
+  submittedAt       DateTime                @default(now()) @map("submitted_at")
+  reviewedAt        DateTime?               @map("reviewed_at")
+  reviewedById      String?                 @map("reviewed_by_id")
+  rejectReason      String?                 @map("reject_reason")
+  createdAt         DateTime                @default(now()) @map("created_at")
+  updatedAt         DateTime                @default(now()) @updatedAt @map("updated_at")
+
+  user       User        @relation("StaffRequestUser", fields: [userId], references: [id], onDelete: Cascade)
+  tenant     Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  shop       Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  approver   User?       @relation("StaffRequestApprover", fields: [approverId], references: [id], onDelete: SetNull)
+  reviewedBy User?       @relation("StaffRequestReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  invitation Invitation? @relation(fields: [invitationId], references: [id], onDelete: SetNull)
+
+  @@index([shopId, status])
+  @@index([tenantId])
+  @@index([approverId])
+  @@index([reviewedById])
+  @@index([invitationId])
+  @@map("staff_registration_requests")
+}
+
+/// Invitation that lets someone request the ADMIN role for a company/branch. Only the hash is stored.
+model Invitation {
+  id           String    @id @default(cuid())
+  tokenHash    String    @unique @map("token_hash")
+  tenantId     String    @map("tenant_id")
+  shopId       String    @map("shop_id")
+  role         UserRole  @default(ADMIN)
+  email        String?
+  expiresAt    DateTime  @map("expires_at")
+  usedAt       DateTime? @map("used_at")
+  usedByUserId String?   @map("used_by_user_id")
+  createdById  String?   @map("created_by_id")
+  createdAt    DateTime  @default(now()) @map("created_at")
+
+  tenant               Tenant                     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  shop                 Shop                       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  usedBy               User?                      @relation("InvitationUsedBy", fields: [usedByUserId], references: [id], onDelete: SetNull)
+  createdBy            User?                      @relation("InvitationCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  registrationRequests StaffRegistrationRequest[]
+
+  @@index([tenantId])
+  @@index([shopId])
+  @@index([usedByUserId])
+  @@index([createdById])
+  @@map("invitations")
+}
+
+/// Stored result of an idempotent POST, replayed when the same key is sent again.
+model IdempotencyKey {
+  id           String   @id @default(cuid())
+  userId       String   @map("user_id")
+  endpoint     String
+  key          String
+  requestHash  String   @map("request_hash")
+  statusCode   Int      @map("status_code")
+  responseBody Json     @map("response_body")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@unique([userId, endpoint, key])
+  @@map("idempotency_keys")
 }

@@ -1,8 +1,13 @@
-import type { Request, Response } from "express";
+import type { CookieOptions, Request, Response } from "express";
+import { ipKeyGenerator } from "express-rate-limit";
+import { signInSchema } from "@/validators/auth/auth.validator";
+import { signIn as signInUser } from "@/services/auth/signIn.service";
+import { AuthError } from "@/utils/authErrors";
+import { logger } from "@/config/logger.config";
 import {
   createInitialAdminUser,
   getCurrentUser,
-  loginUser,
+  getLegacyLoginUser,
   logoutSession,
   refreshSession,
   requestPasswordReset,
@@ -11,39 +16,117 @@ import {
 } from "@/services/auth/auth.service";
 import type { AuthRequest } from "@/types/auth.types";
 
-export const login = async (req: Request, res: Response) => {
-  console.log(`[LoginController] Login attempt:`, JSON.stringify(req.body));
-  const { email, password } = req.body as { email?: string; password?: string };
-  if (!email || !password) {
-    console.log(`[LoginController] Missing credentials`);
-    return res.status(400).json({ success: false, message: "email and password are required" });
+export const REFRESH_COOKIE = "refresh_token";
+
+function refreshCookieOptions(expiresAt?: Date): CookieOptions {
+  const isProd = process.env.NODE_ENV === "production";
+  return {
+    httpOnly: true,
+    secure: isProd,
+    // FE and API are on different sites in production, so the cookie must be sent cross-site.
+    sameSite: isProd ? "none" : "lax",
+    path: "/",
+    ...(expiresAt ? { expires: expiresAt } : {}),
+  };
+}
+
+function clientIp(req: Request): string {
+  const ip = req.ip ?? req.socket.remoteAddress ?? "unknown";
+  // Groups IPv6 addresses by /56 so rotating within one allocation doesn't reset the counter.
+  return ip === "unknown" ? ip : ipKeyGenerator(ip);
+}
+
+/** POST /v1/auth/sign-in (BE-02) */
+export const signIn = async (req: Request, res: Response) => {
+  const parsed = signInSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const err = new AuthError("VALIDATION_ERROR");
+    return res.status(err.status).json(err.toJSON());
   }
 
   try {
-    const { user, tokens } = await loginUser(email, password);
-    return res.status(200).json({ 
-      success: true, 
-      user, 
-      accessToken: tokens.accessToken,
-      refreshToken: tokens.refreshToken 
+    const result = await signInUser(
+      { email: parsed.data.email, password: parsed.data.password, rememberMe: parsed.data.remember_me },
+      { ip: clientIp(req), userAgent: req.get("user-agent") },
+    );
+
+    res.cookie(REFRESH_COOKIE, result.refreshToken, refreshCookieOptions(result.refreshExpiresAt));
+    return res.status(200).json({
+      success: true,
+      session: result.session,
+      user: result.user,
+      role: result.role,
+      branches: result.branches,
     });
   } catch (error: any) {
-    return res.status(error.status ?? 500).json({
-      success: false,
-      message: error.message ?? "Unexpected failure",
+    if (error instanceof AuthError) {
+      if (error.code === "TOO_MANY_ATTEMPTS" && error.details?.retry_after_seconds) {
+        res.set("Retry-After", String(error.details.retry_after_seconds));
+      }
+      return res.status(error.status).json(error.toJSON());
+    }
+    logger.error({ err: error?.message }, "[SignIn] unexpected failure");
+    return res.status(500).json({ success: false, code: "INTERNAL_ERROR", message: "Unexpected failure" });
+  }
+};
+
+/**
+ * Legacy POST /v1/auth/login, kept for existing clients. Runs the BE-02 sign-in (lockout, account
+ * state checks, audit) and returns the old body: { success, user, accessToken, refreshToken }.
+ * No cookie is set: these clients send the refresh token in the body. Accepts remember_me or
+ * rememberMe. Errors use the sign-in codes (401 INVALID_CREDENTIALS, 403 ACCOUNT_*, 429 ...).
+ */
+export const login = async (req: Request, res: Response) => {
+  const raw = (req.body ?? {}) as Record<string, unknown>;
+  const parsed = signInSchema.safeParse({
+    email: raw.email,
+    password: raw.password,
+    remember_me: raw.remember_me ?? raw.rememberMe ?? false,
+  });
+  if (!parsed.success) {
+    // Legacy clients were built against 400 here; /sign-in returns 422.
+    return res.status(400).json(new AuthError("VALIDATION_ERROR").toJSON());
+  }
+
+  try {
+    const result = await signInUser(
+      { email: parsed.data.email, password: parsed.data.password, rememberMe: parsed.data.remember_me },
+      { ip: clientIp(req), userAgent: req.get("user-agent") },
+    );
+    const user = await getLegacyLoginUser(result.user.id);
+    return res.status(200).json({
+      success: true,
+      user,
+      accessToken: result.session.access_token,
+      refreshToken: result.refreshToken,
     });
+  } catch (error: any) {
+    if (error instanceof AuthError) {
+      if (error.details?.retry_after_seconds) res.set("Retry-After", String(error.details.retry_after_seconds));
+      return res.status(error.status).json(error.toJSON());
+    }
+    logger.error({ err: error?.message }, "[Login] unexpected failure");
+    return res.status(500).json({ success: false, code: "INTERNAL_ERROR", message: "Unexpected failure" });
   }
 };
 
 export const refresh = async (req: Request, res: Response) => {
-  const { refreshToken } = req.body as { refreshToken?: string };
+  const fromCookie: string | undefined = req.cookies?.[REFRESH_COOKIE];
+  const refreshToken = (req.body as { refreshToken?: string })?.refreshToken ?? fromCookie;
   if (!refreshToken) {
     return res.status(400).json({ success: false, message: "refreshToken is required" });
   }
 
   try {
     const data = await refreshSession(refreshToken);
-    return res.status(200).json({ success: true, data });
+    if (fromCookie && refreshToken === fromCookie) {
+      // Cookie-based (sign-in) session: rotate the cookie, keep the new refresh token out of the body.
+      res.cookie(REFRESH_COOKIE, data.tokens.refreshToken, refreshCookieOptions(data.tokens.refreshExpiresAt));
+      const { refreshToken: _omit, refreshExpiresAt: _exp, ...tokens } = data.tokens;
+      return res.status(200).json({ success: true, data: { ...data, tokens } });
+    }
+    const { refreshExpiresAt: _exp, ...tokens } = data.tokens;
+    return res.status(200).json({ success: true, data: { ...data, tokens } });
   } catch (error: any) {
     return res.status(error.status ?? 500).json({
       success: false,
@@ -53,13 +136,14 @@ export const refresh = async (req: Request, res: Response) => {
 };
 
 export const logout = async (req: Request, res: Response) => {
-  const { refreshToken } = req.body as { refreshToken?: string };
+  const refreshToken = (req.body as { refreshToken?: string })?.refreshToken ?? req.cookies?.[REFRESH_COOKIE];
   if (!refreshToken) {
     return res.status(400).json({ success: false, message: "refreshToken is required" });
   }
 
   try {
     await logoutSession(refreshToken);
+    res.clearCookie(REFRESH_COOKIE, refreshCookieOptions());
     return res.status(200).json({ success: true, message: "Logged out" });
   } catch (error: any) {
     return res.status(error.status ?? 500).json({

@@ -40,6 +40,7 @@ async function main() {
         fullName: `Technician ${i}`,
         role: 'TECHNICIAN',
         isActive: true,
+        status: 'APPROVED',
       },
     });
     techs.push(tech);

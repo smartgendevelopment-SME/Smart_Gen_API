@@ -40,6 +40,7 @@ async function main() {
         password: hashedPassword,
         fullName: admin.name,
         role: 'ADMIN',
+        status: 'APPROVED',
         tenantId: systemTenant.id,
       },
     });

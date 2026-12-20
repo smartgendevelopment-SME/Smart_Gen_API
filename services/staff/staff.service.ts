@@ -208,6 +208,7 @@ export const createStaffMember = async (
         fullName: data.name,
         phone: data.phone?.trim() ? data.phone.trim() : null,
         staffDisplayId,
+        status: "APPROVED",
       } as any,
     });
   } catch (error: any) {
@@ -251,7 +252,10 @@ export const updateStaffMember = async (
   if (data.email !== undefined) updateData.email = data.email;
   if (data.phone !== undefined) updateData.phone = data.phone === null ? null : data.phone.trim() || null;
   if (data.role !== undefined) updateData.role = data.role;
-  if (data.isActive !== undefined) updateData.isActive = data.isActive;
+  if (data.isActive !== undefined) {
+    updateData.isActive = data.isActive;
+    updateData.status = data.isActive ? "APPROVED" : "DISABLED";
+  }
   if (passwordHash !== undefined) updateData.password = passwordHash;
 
   try {
@@ -292,7 +296,7 @@ export const deactivateStaffMember = async (
   try {
     await prisma.user.update({
       where: { id: targetId },
-      data: { isActive: false },
+      data: { isActive: false, status: "DISABLED" },
     });
   } catch (error: any) {
     if (error.code === "P2025") {
@@ -393,6 +397,7 @@ export const registerStaffService = async (
         tenantId: shop.tenantId,
         shopId: shop.id,
         isActive: true,
+        status: "APPROVED",
       } as any,
       select: {
         id: true,

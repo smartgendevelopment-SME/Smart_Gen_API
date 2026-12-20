@@ -41,6 +41,7 @@ export const createTenantUser = async (
         fullName: data.fullName ?? data.email,
         password: passwordHash,
         role: data.role,
+        status: "APPROVED",
         tenantId,
         shopId: data.shopId,
       },
@@ -62,7 +63,10 @@ export const updateTenantUser = async (
   try {
     return await prisma.user.update({
       where: { id, tenantId },
-      data,
+      data: {
+        ...data,
+        ...(data.isActive !== undefined ? { status: data.isActive ? "APPROVED" : "DISABLED" } : {}),
+      },
       select: { id: true, email: true, role: true, isActive: true, shopId: true, updatedAt: true },
     });
   } catch (error: any) {

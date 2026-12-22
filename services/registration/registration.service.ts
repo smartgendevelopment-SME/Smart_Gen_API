@@ -7,6 +7,22 @@ import { verifyPaymentIntent } from "@/services/stripe/stripe.service";
 import { generateUniqueShopCode } from "@/services/shop/shop.service";
 import bcrypt from "bcrypt";
 
+/**
+ * What fullData stores for the owner: the bcrypt hash only, never the password itself.
+ * (Requests made before this change held the plain password; the 20261219120000 migration hashes them.)
+ */
+type StoredOwner = { name: string; email: string; password_hash?: string; password?: string };
+type StoredRegistrationData = Omit<RegisterShopRequest, "owner"> & { owner: StoredOwner };
+
+const ONBOARDING_BCRYPT_ROUNDS = 10;
+
+/** The owner's password hash from a stored request; hashes a legacy plain password if one is left. */
+async function ownerPasswordHash(owner: StoredOwner): Promise<string> {
+  if (owner.password_hash) return owner.password_hash;
+  if (owner.password) return bcrypt.hash(owner.password, ONBOARDING_BCRYPT_ROUNDS);
+  throw { status: 500, message: "Registration request has no owner password" };
+}
+
 export const createRegistrationRequest = async (data: RegisterShopRequest) => {
   logger.info(`[RegistrationService] Creating request for shop: ${data.shop_name}`);
 
@@ -16,12 +32,19 @@ export const createRegistrationRequest = async (data: RegisterShopRequest) => {
 
   const approvalToken = uuidv4();
 
+  // Hash now: the request waits for approval and payment, and the plain password must never be stored.
+  const { password, ...owner } = data.owner;
+  const stored: StoredRegistrationData = {
+    ...data,
+    owner: { ...owner, password_hash: await bcrypt.hash(password, ONBOARDING_BCRYPT_ROUNDS) },
+  };
+
   const request = await prisma.registrationRequest.create({
     data: {
       shopName: data.shop_name,
       ownerEmail: data.owner.email,
       ownerName: data.owner.name,
-      fullData: data as any,
+      fullData: stored as any,
       approvalToken,
       status: "PENDING"
     }
@@ -86,8 +109,8 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
     if (!isPaid) throw { status: 400, message: "Payment not verified" };
   }
 
-  const data = request.fullData as unknown as RegisterShopRequest;
-  const hashedPassword = await bcrypt.hash(data.owner.password, 10);
+  const data = request.fullData as unknown as StoredRegistrationData;
+  const hashedPassword = await ownerPasswordHash(data.owner);
 
   // atomic creation
   try {

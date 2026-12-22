@@ -10,6 +10,7 @@ const httpLoggerMiddleware = pinoHttp({
       "req.headers.cookie",
       "req.body.password",
       "req.body.confirmPassword",
+      "req.body.owner.password",
       "req.body.token",
       "req.body.accessToken",
       "req.body.refreshToken",

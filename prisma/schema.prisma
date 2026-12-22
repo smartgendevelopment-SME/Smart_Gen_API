@@ -30,6 +30,10 @@ enum AuthAuditEvent {
   LOGIN_FAILED
   LOGIN_LOCKED
   REGISTRATION_SUBMITTED
+  REQUEST_APPROVED
+  REQUEST_REJECTED
+  PASSWORD_RESET_REQUESTED
+  PASSWORD_RESET_COMPLETED
 }
 
 enum StaffRegistrationStatus {
@@ -98,6 +102,7 @@ model Tenant {
   name      String
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  branchRoles UserBranchRole[]
 
   shops Shop[]
   users User[]
@@ -145,6 +150,7 @@ model Shop {
   purchaseOrders PurchaseOrder[]
   settings       ShopSettings?
   appointments   Appointment[]
+  branchRoles    UserBranchRole[]
   tasks          Task[]
   staffRoles     StaffRole[]
 
@@ -170,6 +176,10 @@ model User {
   isEmailVerified Boolean  @default(false)
   /// Account lifecycle used by sign-in. Kept in sync with isActive.
   status          UserStatus @default(PENDING)
+  /// Company owner: can manage every branch of the tenant. Other ADMINs are scoped by user_branch_roles.
+  isSuperAdmin    Boolean    @default(false)
+  /// Access tokens issued before this time are rejected (set on password reset: "sign out everywhere").
+  sessionsValidAfter DateTime?
   twoFactorEnabled Boolean @default(false)
   twoFactorSecret  String?
   createdAt       DateTime @default(now())
@@ -184,6 +194,9 @@ model User {
   emailVerificationTokens EmailVerificationToken[]
   passwordResetTokens     PasswordResetToken[]
   emailLogs               EmailLog[]
+  passwordHistory         PasswordHistory[]
+  branchRoles             UserBranchRole[] @relation("BranchRoleUser")
+  branchRolesGranted      UserBranchRole[] @relation("BranchRoleGrantedBy")
   repairPartsUsed         RepairPartsUsed[]
   appointments            Appointment[] @relation("TechnicianAppointments")
   repairNotes             RepairNote[]
@@ -203,17 +216,18 @@ model User {
 
 
 model PasswordResetToken {
-  id        String   @id @default(cuid())
+  id        String    @id @default(cuid())
   userId    String
-  token     String   @unique
+  /// SHA-256 (hex) of the token sent by email. The token itself is never stored.
+  tokenHash String    @unique
   expiresAt DateTime
-  used      Boolean  @default(false)
-  createdAt DateTime @default(now())
+  /// Set when the token is used, or when a newer reset request replaces it.
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
-  @@index([token])
 }
 
 model RefreshToken {
@@ -742,6 +756,8 @@ model AuthAuditLog {
   ip        String?
   userAgent String?        @map("user_agent")
   reason    String?
+  /// Who performed the action, when it is not the user themselves (e.g. the approving admin)
+  actorId   String?        @map("actor_id")
   createdAt DateTime       @default(now()) @map("created_at")
 
   @@index([userId])
@@ -828,4 +844,51 @@ model IdempotencyKey {
 
   @@unique([userId, endpoint, key])
   @@map("idempotency_keys")
+}
+
+/// Role a user holds in a branch. Written when a registration request is approved (BE-08).
+model UserBranchRole {
+  id          String   @id @default(cuid())
+  userId      String   @map("user_id")
+  tenantId    String   @map("tenant_id")
+  shopId      String   @map("shop_id")
+  role        UserRole
+  grantedById String?  @map("granted_by_id")
+  grantedAt   DateTime @default(now()) @map("granted_at")
+
+  user      User   @relation("BranchRoleUser", fields: [userId], references: [id], onDelete: Cascade)
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  shop      Shop   @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  grantedBy User?  @relation("BranchRoleGrantedBy", fields: [grantedById], references: [id], onDelete: SetNull)
+
+  @@unique([userId, shopId])
+  @@index([shopId, role])
+  @@index([tenantId])
+  @@index([grantedById])
+  @@map("user_branch_roles")
+}
+
+/// One row per accepted forgot-password request (known or unknown email). Used for rate limits (BE-03).
+model PasswordResetRequest {
+  id        String   @id @default(cuid())
+  emailHash String   @map("email_hash")
+  ip        String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([emailHash, createdAt])
+  @@index([ip, createdAt])
+  @@map("password_reset_requests")
+}
+
+/// Previous password hashes, used to block reuse of the last 5 passwords (BE-04).
+model PasswordHistory {
+  id           String   @id @default(cuid())
+  userId       String   @map("user_id")
+  passwordHash String   @map("password_hash")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("password_history")
 }

@@ -1,12 +1,12 @@
 import { env } from "@/config/env";
 import { prisma } from "@/db/prisma";
+import { runAsSystem } from "@/db/rlsContext";
 import { randomToken, sha256Base64Url } from "@/utils/crypto.util";
 import { signAccessToken, signRefreshToken, verifyRefreshToken } from "@/utils/jwt.util";
 import bcrypt from "bcrypt";
+import { applyNewPassword, assertPasswordPolicy, PASSWORD_BCRYPT_ROUNDS } from "@/services/auth/passwordChange.service";
 
-import { sendPasswordResetEmail } from "@/services/email/email.service";
 import { getUserBranches } from "@/services/auth/branches.service";
-import { v4 as uuidv4 } from "uuid";
 
 const BCRYPT_ROUNDS = 12;
 
@@ -285,6 +285,7 @@ export async function getCurrentUser(userId: string) {
 }
 
 export async function createInitialAdminUser(email: string, password: string, tenantName: string) {
+  assertPasswordPolicy(password);
   const existingAdmin = await prisma.user.findFirst({
     where: { role: "ADMIN" },
   });
@@ -314,71 +315,49 @@ export async function createInitialAdminUser(email: string, password: string, te
   return user;
 }
 
-export async function requestPasswordReset(email: string) {
-  const user = await prisma.user.findUnique({
-    where: { email },
-  });
-
-  if (!user) {
-    // Return early to avoid account enumeration, but don't throw error for non-existent users
-    return;
+/**
+ * PATCH /auth/me. Changing the password needs the current one, follows the same policy and history
+ * rules as a reset, and signs the user out everywhere (this session included): they sign in again.
+ */
+export async function updateCurrentUser(
+  userId: string,
+  data: { fullName?: string; password?: string; currentPassword?: string },
+): Promise<{ user: { id: string; email: string | null; fullName: string; role: string; tenantId: string; shopId: string | null }; sessionsRevoked: boolean }> {
+  let newHash: string | null = null;
+  if (data.password !== undefined) {
+    if (typeof data.password !== "string" || !data.password) throw { status: 422, code: "VALIDATION_ERROR", message: "password must be a non-empty string" };
+    if (typeof data.currentPassword !== "string" || !data.currentPassword) {
+      throw { status: 422, code: "CURRENT_PASSWORD_REQUIRED", message: "current_password is required to change the password" };
+    }
+    assertPasswordPolicy(data.password);
+    newHash = await bcrypt.hash(data.password, PASSWORD_BCRYPT_ROUNDS);
   }
 
-  const token = uuidv4();
-  const expiresAt = new Date(Date.now() + 30 * 60 * 1000); // 30 minutes
-
-  await prisma.passwordResetToken.create({
-    data: {
-      userId: user.id,
-      token,
-      expiresAt,
+  // BE-09: runs as system. It only touches the caller's own row (userId comes from the verified
+  // token), and the password change also writes system-only tables (password_history,
+  // RefreshToken, login_attempts) that the app_user role may not touch.
+  return runAsSystem(() => prisma.$transaction(
+    async (tx) => {
+      if (newHash) {
+        const account = await tx.user.findUnique({ where: { id: userId }, select: { id: true, email: true, password: true } });
+        if (!account) throw { status: 404, message: "User not found" };
+        if (!(await verifyPassword(data.currentPassword!, account.password))) {
+          throw { status: 422, code: "CURRENT_PASSWORD_INCORRECT", message: "The current password is incorrect" };
+        }
+        await applyNewPassword(tx, account, data.password!, newHash);
+      }
+      const updateData: Record<string, unknown> = {};
+      if (data.fullName) {
+        updateData.fullName = data.fullName;
+        updateData.name = data.fullName; // Sync both name fields if they exist
+      }
+      const user = await tx.user.update({
+        where: { id: userId },
+        data: updateData,
+        select: { id: true, email: true, fullName: true, role: true, tenantId: true, shopId: true },
+      });
+      return { user, sessionsRevoked: newHash !== null };
     },
-  });
-
-  // This endpoint is email-driven, so user.email should exist for matched rows.
-  await sendPasswordResetEmail(user.id, user.email ?? email, token);
-}
-
-export async function completePasswordReset(token: string, newPassword: string) {
-  const storedToken = await prisma.passwordResetToken.findUnique({
-    where: { token },
-  });
-
-  if (!storedToken || storedToken.used || storedToken.expiresAt < new Date()) {
-    throw { status: 400, message: "Invalid or expired reset token" };
-  }
-
-  const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
-
-  await prisma.$transaction([
-    prisma.user.update({
-      where: { id: storedToken.userId },
-      data: { password: passwordHash },
-    }),
-    prisma.passwordResetToken.update({
-      where: { id: storedToken.id },
-      data: { used: true },
-    }),
-  ]);
-}
-
-export async function updateCurrentUser(userId: string, data: { fullName?: string; password?: string }) {
-  const updateData: any = {};
-  
-  if (data.fullName) {
-    updateData.fullName = data.fullName;
-    updateData.name = data.fullName; // Sync both name fields if they exist
-  }
-  
-  if (data.password) {
-    updateData.password = await hashPassword(data.password);
-  }
-
-  const user = await prisma.user.update({
-    where: { id: userId },
-    data: updateData,
-    select: { id: true, email: true, fullName: true, role: true, tenantId: true, shopId: true }
-  });
-
-  return user;
+    { timeout: 15_000 },
+  ));
 }

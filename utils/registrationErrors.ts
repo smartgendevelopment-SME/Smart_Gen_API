@@ -12,6 +12,15 @@ export const REGISTRATION_ERRORS = {
   REGISTRATION_CLOSED: { status: 403, message: "This branch is not accepting registrations" },
   BRANCH_NOT_FOUND: { status: 404, message: "Branch not found for this company" },
   REQUEST_EXISTS: { status: 409, message: "You already have a pending or approved registration request" },
+  // BE-08 admin review
+  NOT_BRANCH_ADMIN: { status: 403, message: "You are not an admin of this branch" },
+  ADMIN_ROLE_NOT_ALLOWED: {
+    status: 403,
+    message: "Only the company owner can grant the admin role, unless the request came with an admin invitation",
+  },
+  REQUEST_NOT_FOUND: { status: 404, message: "Registration request not found" },
+  INVALID_STATE: { status: 409, message: "Only pending requests can be approved or rejected" },
+  APPLICANT_NOT_PENDING: { status: 409, message: "The applicant's account is no longer pending (for example, it was disabled)" },
   VALIDATION_ERROR: { status: 422, message: "Some fields are invalid" },
   IDEMPOTENCY_KEY_MISMATCH: {
     status: 422,

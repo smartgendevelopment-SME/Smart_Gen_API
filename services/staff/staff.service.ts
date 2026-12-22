@@ -13,6 +13,7 @@ import { ApiError } from "@/utils/common.util";
 import { signAccessToken, type JwtRole } from "@/utils/jwt.util";
 import type { UserRole } from "@prisma/client";
 import bcrypt from "bcrypt";
+import { applyNewPassword, assertPasswordPolicy, hashNewPassword, PASSWORD_BCRYPT_ROUNDS } from "@/services/auth/passwordChange.service";
 import crypto from "crypto";
 import type { CreateStaffInput, UpdateStaffInput } from "@/validators/staff/staff.validator";
 import { assertNoPendingRequest, rejectPendingRequestOnDisable } from "@/services/registration/requestSync.service";
@@ -195,15 +196,15 @@ export const createStaffMember = async (
   shopId: string,
   data: CreateStaffInput,
 ): Promise<{ staffDisplayId: string }> => {
+  const passwordHash = await hashNewPassword(data.password);
   const staffDisplayId = await nextStaffDisplayId(tenantId);
-  const passwordHash = await bcrypt.hash(data.password, BCRYPT_ROUNDS);
 
   try {
     await prisma.user.create({
       data: {
         tenantId,
         shopId,
-        email: data.email,
+        email: data.email.trim().toLowerCase(),
         password: passwordHash,
         role: data.role,
         name: data.name,
@@ -243,22 +244,23 @@ export const updateStaffMember = async (
     throw { status: 400, code: "SELF_ACTION" };
   }
 
+  // An admin setting a password: same policy and history rules, and the staff member is signed out everywhere.
+  if (data.password !== undefined) assertPasswordPolicy(data.password);
   const passwordHash =
-    data.password !== undefined ? await bcrypt.hash(data.password, BCRYPT_ROUNDS) : undefined;
+    data.password !== undefined ? await bcrypt.hash(data.password, PASSWORD_BCRYPT_ROUNDS) : undefined;
 
   const updateData: Record<string, unknown> = {};
   if (data.name !== undefined) {
     updateData.name = data.name;
     updateData.fullName = data.name;
   }
-  if (data.email !== undefined) updateData.email = data.email;
+  if (data.email !== undefined) updateData.email = data.email.trim().toLowerCase();
   if (data.phone !== undefined) updateData.phone = data.phone === null ? null : data.phone.trim() || null;
   if (data.role !== undefined) updateData.role = data.role;
   if (data.isActive !== undefined) {
     updateData.isActive = data.isActive;
     updateData.status = data.isActive ? "APPROVED" : "DISABLED";
   }
-  if (passwordHash !== undefined) updateData.password = passwordHash;
 
   try {
     await prisma.$transaction(async (tx) => {
@@ -269,6 +271,10 @@ export const updateStaffMember = async (
         where: { id: targetId },
         data: updateData as any,
       });
+      if (passwordHash !== undefined) {
+        const account = await tx.user.findUniqueOrThrow({ where: { id: targetId }, select: { id: true, email: true, password: true } });
+        await applyNewPassword(tx, account, data.password!, passwordHash);
+      }
     });
   } catch (error: any) {
     if (error.code === "P2002") {
@@ -348,6 +354,7 @@ export const registerStaffService = async (
   payload: RegisterStaffRequestDto,
   context: StaffAuthContextDto,
 ): Promise<RegisterStaffResponseDto> => {
+  assertPasswordPolicy(payload.password);
   if (!isValidRequestSource(context, payload)) {
     throw new ApiError(401, "Invalid request signature");
   }

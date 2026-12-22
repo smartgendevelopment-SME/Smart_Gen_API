@@ -1,6 +1,6 @@
 import type { CookieOptions, Request, Response } from "express";
 import { ipKeyGenerator } from "express-rate-limit";
-import { signInSchema } from "@/validators/auth/auth.validator";
+import { legacyResetPasswordSchema, resetPasswordSchema, resetValidateQuerySchema, signInSchema } from "@/validators/auth/auth.validator";
 import { signIn as signInUser } from "@/services/auth/signIn.service";
 import { AuthError } from "@/utils/authErrors";
 import { logger } from "@/config/logger.config";
@@ -21,6 +21,7 @@ import {
   updateCurrentUser,
 } from "@/services/auth/auth.service";
 import type { AuthRequest } from "@/types/auth.types";
+import { PasswordPolicyError, PasswordReusedError } from "@/services/auth/passwordChange.service";
 
 export const REFRESH_COOKIE = "refresh_token";
 
@@ -231,7 +232,9 @@ function sendResetError(res: Response, error: any, where: string) {
 /** GET /v1/auth/reset/validate?token= (BE-04) */
 export const validateReset = async (req: Request, res: Response) => {
   try {
-    const token = typeof req.query.token === "string" ? req.query.token : "";
+    const parsed = resetValidateQuerySchema.safeParse(req.query);
+    // A missing, repeated (?token=a&token=b) or oversized token is just an unusable link: 410.
+    const token = parsed.success ? parsed.data.token : "";
     return res.status(200).json(await validateResetToken(token));
   } catch (error) {
     return sendResetError(res, error, "validate");
@@ -240,10 +243,9 @@ export const validateReset = async (req: Request, res: Response) => {
 
 /** POST /v1/auth/reset { token, new_password } -> 204 (BE-04) */
 export const resetPasswordV2 = async (req: Request, res: Response) => {
-  const { token, new_password } = (req.body ?? {}) as { token?: unknown; new_password?: unknown };
-  if (typeof token !== "string" || !token || typeof new_password !== "string") {
-    return sendResetError(res, new ResetError("VALIDATION_ERROR"), "reset");
-  }
+  const parsed = resetPasswordSchema.safeParse(req.body ?? {});
+  if (!parsed.success) return sendResetError(res, new ResetError("VALIDATION_ERROR"), "reset");
+  const { token, new_password } = parsed.data;
   try {
     await resetPasswordWithToken(token, new_password, { ip: clientIp(req), userAgent: req.get("user-agent") });
     res.clearCookie(REFRESH_COOKIE, refreshCookieOptions());
@@ -255,10 +257,11 @@ export const resetPasswordV2 = async (req: Request, res: Response) => {
 
 /** Legacy POST /v1/auth/reset-password { token, password }. Same rules as /auth/reset; kept for older clients. */
 export const resetPassword = async (req: Request, res: Response) => {
-  const { token, password } = (req.body ?? {}) as { token?: unknown; password?: unknown };
-  if (typeof token !== "string" || !token || typeof password !== "string") {
+  const parsed = legacyResetPasswordSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
     return res.status(422).json({ success: false, code: "VALIDATION_ERROR", message: "Token and password are required" });
   }
+  const { token, password } = parsed.data;
   try {
     await resetPasswordWithToken(token, password, { ip: clientIp(req), userAgent: req.get("user-agent") });
     return res.status(200).json({ success: true, message: "Password has been reset successfully" });
@@ -273,13 +276,20 @@ export const updateMe = async (req: AuthRequest, res: Response) => {
   }
 
   try {
-    const { fullName, password } = req.body;
-    const data = await updateCurrentUser(req.user.id, { fullName, password });
-    return res.status(200).json({ success: true, data });
+    const { fullName, password, current_password } = (req.body ?? {}) as { fullName?: string; password?: string; current_password?: string };
+    const { user, sessionsRevoked } = await updateCurrentUser(req.user.id, { fullName, password, currentPassword: current_password });
+    // A password change signs out everywhere, this session included: the client must sign in again.
+    if (sessionsRevoked) res.clearCookie(REFRESH_COOKIE, refreshCookieOptions());
+    return res.status(200).json({ success: true, data: user, sessions_revoked: sessionsRevoked });
   } catch (error: any) {
-    return res.status(error.status ?? 500).json({
+    if (error instanceof PasswordPolicyError || error instanceof PasswordReusedError) {
+      return res.status(error.status).json(error.toJSON());
+    }
+    const status = typeof error?.status === "number" ? error.status : 500;
+    return res.status(status).json({
       success: false,
-      message: error.message ?? "Failed to update profile",
+      ...(error?.code ? { code: error.code } : {}),
+      message: status === 500 ? "Failed to update profile" : error.message,
     });
   }
 };

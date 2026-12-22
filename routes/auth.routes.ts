@@ -1,4 +1,4 @@
-import { signInIpRateLimiter } from "@/middlewares/rateLimit.middleware";
+import { resetIpRateLimiter, signInIpRateLimiter } from "@/middlewares/rateLimit.middleware";
 import { authenticate } from "@/middlewares/auth.middleware";
 import { requireAllowedOriginForCookie } from "@/middlewares/originCheck.middleware";
 import { createInitialAdmin, signIn, validateReset, resetPasswordV2, login, logout, me, refresh, forgotPassword, resetPassword, updateMe, REFRESH_COOKIE } from "@/controllers/auth.controller";
@@ -16,8 +16,9 @@ router.get("/me", authenticate, me);
 router.patch("/me", authenticate, updateMe);
 router.post("/init-admin", createInitialAdmin);
 router.post("/forgot-password", forgotPassword);
-router.post("/reset-password", resetPassword); // legacy
-router.get("/reset/validate", validateReset);
-router.post("/reset", resetPasswordV2);
+// Legacy: same service as /auth/reset (policy, history, sign out everywhere), old body and response shape.
+router.post("/reset-password", resetIpRateLimiter, resetPassword);
+router.get("/reset/validate", resetIpRateLimiter, validateReset);
+router.post("/reset", resetIpRateLimiter, resetPasswordV2);
 
 export default router;

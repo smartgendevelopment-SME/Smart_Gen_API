@@ -12,7 +12,7 @@ export const LOCK_SECONDS = 15 * 60;
  */
 export function hashEmail(normalisedEmail: string): string {
   return crypto
-    .createHmac("sha256", env.ACCESS_TOKEN_SECRET)
+    .createHmac("sha256", env.EMAIL_HASH_SECRET || env.ACCESS_TOKEN_SECRET)
     .update(`login-email:${normalisedEmail}`)
     .digest("hex");
 }

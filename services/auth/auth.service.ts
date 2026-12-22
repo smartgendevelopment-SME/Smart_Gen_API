@@ -3,6 +3,7 @@ import { prisma } from "@/db/prisma";
 import { randomToken, sha256Base64Url } from "@/utils/crypto.util";
 import { signAccessToken, signRefreshToken, verifyRefreshToken } from "@/utils/jwt.util";
 import bcrypt from "bcrypt";
+import { applyNewPassword, assertPasswordPolicy, PASSWORD_BCRYPT_ROUNDS } from "@/services/auth/passwordChange.service";
 
 import { getUserBranches } from "@/services/auth/branches.service";
 
@@ -283,6 +284,7 @@ export async function getCurrentUser(userId: string) {
 }
 
 export async function createInitialAdminUser(email: string, password: string, tenantName: string) {
+  assertPasswordPolicy(password);
   const existingAdmin = await prisma.user.findFirst({
     where: { role: "ADMIN" },
   });
@@ -312,23 +314,46 @@ export async function createInitialAdminUser(email: string, password: string, te
   return user;
 }
 
-export async function updateCurrentUser(userId: string, data: { fullName?: string; password?: string }) {
-  const updateData: any = {};
-  
-  if (data.fullName) {
-    updateData.fullName = data.fullName;
-    updateData.name = data.fullName; // Sync both name fields if they exist
-  }
-  
-  if (data.password) {
-    updateData.password = await hashPassword(data.password);
+/**
+ * PATCH /auth/me. Changing the password needs the current one, follows the same policy and history
+ * rules as a reset, and signs the user out everywhere (this session included): they sign in again.
+ */
+export async function updateCurrentUser(
+  userId: string,
+  data: { fullName?: string; password?: string; currentPassword?: string },
+): Promise<{ user: { id: string; email: string | null; fullName: string; role: string; tenantId: string; shopId: string | null }; sessionsRevoked: boolean }> {
+  let newHash: string | null = null;
+  if (data.password !== undefined) {
+    if (typeof data.password !== "string" || !data.password) throw { status: 422, code: "VALIDATION_ERROR", message: "password must be a non-empty string" };
+    if (typeof data.currentPassword !== "string" || !data.currentPassword) {
+      throw { status: 422, code: "CURRENT_PASSWORD_REQUIRED", message: "current_password is required to change the password" };
+    }
+    assertPasswordPolicy(data.password);
+    newHash = await bcrypt.hash(data.password, PASSWORD_BCRYPT_ROUNDS);
   }
 
-  const user = await prisma.user.update({
-    where: { id: userId },
-    data: updateData,
-    select: { id: true, email: true, fullName: true, role: true, tenantId: true, shopId: true }
-  });
-
-  return user;
+  return prisma.$transaction(
+    async (tx) => {
+      if (newHash) {
+        const account = await tx.user.findUnique({ where: { id: userId }, select: { id: true, email: true, password: true } });
+        if (!account) throw { status: 404, message: "User not found" };
+        if (!(await verifyPassword(data.currentPassword!, account.password))) {
+          throw { status: 422, code: "CURRENT_PASSWORD_INCORRECT", message: "The current password is incorrect" };
+        }
+        await applyNewPassword(tx, account, data.password!, newHash);
+      }
+      const updateData: Record<string, unknown> = {};
+      if (data.fullName) {
+        updateData.fullName = data.fullName;
+        updateData.name = data.fullName; // Sync both name fields if they exist
+      }
+      const user = await tx.user.update({
+        where: { id: userId },
+        data: updateData,
+        select: { id: true, email: true, fullName: true, role: true, tenantId: true, shopId: true },
+      });
+      return { user, sessionsRevoked: newHash !== null };
+    },
+    { timeout: 15_000 },
+  );
 }

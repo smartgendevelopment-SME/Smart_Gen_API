@@ -10,7 +10,23 @@ export type AccessTokenClaims = {
   role: JwtRole;
   tenantId: string;
   shopId: string | null;
+  /** Issued-at, seconds since epoch (set by jsonwebtoken). */
+  iat?: number;
+  /** Issued-at in milliseconds (set by signAccessToken), for an exact "sign out everywhere" cutoff. */
+  iat_ms?: number;
 };
+
+/**
+ * True when a token was issued before the user's "sign out everywhere" cutoff (password reset or
+ * change). Compared in milliseconds, so a sign-in right after a reset (same second) is accepted.
+ * Tokens from before this change have only `iat` (seconds): the cutoff is rounded up for them.
+ */
+export function issuedBeforeCutoff(claims: { iat?: number; iat_ms?: number }, cutoff: Date | null | undefined): boolean {
+  if (!cutoff) return false;
+  if (typeof claims.iat_ms === "number") return claims.iat_ms < cutoff.getTime();
+  if (typeof claims.iat !== "number") return true;
+  return claims.iat < Math.ceil(cutoff.getTime() / 1000);
+}
 
 export type RefreshTokenClaims = {
   sub: string;
@@ -26,7 +42,8 @@ export function signAccessToken(
     expiresIn,
   };
 
-  return jwt.sign(claims, env.ACCESS_TOKEN_SECRET, options);
+  const { iat: _iat, iat_ms: _iatMs, ...payload } = claims;
+  return jwt.sign({ ...payload, iat_ms: Date.now() }, env.ACCESS_TOKEN_SECRET, options);
 }
 
 export function signRefreshToken(
@@ -50,6 +67,8 @@ export function verifyAccessToken(token: string): AccessTokenClaims {
     role: decoded.role as JwtRole,
     tenantId: String(decoded.tenantId),
     shopId: decoded.shopId === null || decoded.shopId === undefined ? null : String(decoded.shopId),
+    iat: typeof decoded.iat === "number" ? decoded.iat : undefined,
+    iat_ms: typeof decoded.iat_ms === "number" ? decoded.iat_ms : undefined,
   };
 }
 
@@ -74,17 +93,21 @@ function registrationSecret(): string {
 }
 
 export function signRegistrationToken(userId: string): string {
-  return jwt.sign({ sub: userId }, registrationSecret(), {
+  return jwt.sign({ sub: userId, iat_ms: Date.now() }, registrationSecret(), {
     issuer: env.JWT_ISSUER,
     audience: REGISTRATION_AUDIENCE,
     expiresIn: REGISTRATION_TOKEN_TTL_SECONDS,
   });
 }
 
-export function verifyRegistrationToken(token: string): { sub: string } {
+export function verifyRegistrationToken(token: string): { sub: string; iat?: number; iat_ms?: number } {
   const decoded = jwt.verify(token, registrationSecret(), {
     issuer: env.JWT_ISSUER,
     audience: REGISTRATION_AUDIENCE,
   }) as JwtPayload;
-  return { sub: String(decoded.sub) };
+  return {
+    sub: String(decoded.sub),
+    iat: typeof decoded.iat === "number" ? decoded.iat : undefined,
+    iat_ms: typeof decoded.iat_ms === "number" ? decoded.iat_ms : undefined,
+  };
 }

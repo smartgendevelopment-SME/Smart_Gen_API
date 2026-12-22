@@ -1,8 +1,7 @@
 import { prisma } from "@/db/prisma";
-import bcrypt from "bcrypt";
+import { hashNewPassword } from "@/services/auth/passwordChange.service";
 import { assertNoPendingRequest, rejectPendingRequestOnDisable } from "@/services/registration/requestSync.service";
 
-const BCRYPT_ROUNDS = 12;
 
 export const getTenantUsers = async (tenantId: string) => {
   return prisma.user.findMany({
@@ -34,11 +33,11 @@ export const createTenantUser = async (
     fullName?: string;
   }
 ) => {
-  const passwordHash = await bcrypt.hash(data.password, BCRYPT_ROUNDS);
+  const passwordHash = await hashNewPassword(data.password);
   try {
     return await prisma.user.create({
       data: {
-        email: data.email,
+        email: data.email.trim().toLowerCase(),
         fullName: data.fullName ?? data.email,
         password: passwordHash,
         role: data.role,

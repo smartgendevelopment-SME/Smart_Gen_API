@@ -5,9 +5,12 @@ import { RegisterShopRequest } from "@/types/dto/shop.dto";
 import { sendAdminApprovalEmail, sendUserPaymentLinkEmail } from "@/services/email/email.service";
 import { verifyPaymentIntent } from "@/services/stripe/stripe.service";
 import { generateUniqueShopCode } from "@/services/shop/shop.service";
+import { seedDefaultDepartments } from "@/services/admin/department.service";
 import bcrypt from "bcrypt";
+import { assertPasswordPolicy } from "@/services/auth/passwordChange.service";
 
 export const createRegistrationRequest = async (data: RegisterShopRequest) => {
+  assertPasswordPolicy(data.owner.password);
   logger.info(`[RegistrationService] Creating request for shop: ${data.shop_name}`);
 
   // Check if email already exists in users or pending requests
@@ -101,6 +104,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
         update: { name: data.shop_name },
         create: { id: data.tenant_id, name: data.shop_name },
       });
+      await seedDefaultDepartments(tx, tenant.id); // BE-13 (idempotent)
 
       logger.info(`[RegistrationService] Upserting shop: ${data.shop_id}`);
       const shop = await tx.shop.upsert({
@@ -138,6 +142,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
           password: hashedPassword,
           fullName: data.owner.name,
           role: "ADMIN",
+          isSuperAdmin: true, // shop owner
           isActive: true,
           isEmailVerified: true
         },
@@ -149,6 +154,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
           email: data.owner.email.toLowerCase(),
           password: hashedPassword,
           role: "ADMIN",
+          isSuperAdmin: true, // shop owner
           status: "APPROVED",
           isEmailVerified: true,
           isActive: true
@@ -232,7 +238,8 @@ export const createStaffMember = async (data: any) => {
     throw { status: 400, message: "Email is already registered" };
   }
 
-  // 3. Hash password
+  // 3. Hash password (server policy first)
+  assertPasswordPolicy(data.password);
   const hashedPassword = await bcrypt.hash(data.password, 10);
 
   // 4. Create user linked to shop's tenant and shopId

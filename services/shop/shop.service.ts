@@ -9,8 +9,10 @@ import {
 } from "@/types/dto/shop.dto";
 import { logger } from "@/config/logger.config";
 import bcrypt from "bcrypt";
+import { assertPasswordPolicy } from "@/services/auth/passwordChange.service";
 import crypto from "crypto";
 import { v4 as uuidv4 } from "uuid";
+import { seedDefaultDepartments } from "@/services/admin/department.service";
 
 const SHOP_CODE_PREFIX = "SHOP-";
 const SHOP_CODE_BYTES = 4;
@@ -88,6 +90,7 @@ export const shopRegister = async (
 
   logger.info(`[shopRegister] -> Starting registration for shop: ${shop_name}`);
 
+  assertPasswordPolicy(owner.password);
   const hashedPassword = await bcrypt.hash(owner.password, 10);
 
   logger.info(`[shopRegister] -> Starting atomic transaction`);
@@ -98,6 +101,7 @@ export const shopRegister = async (
     const tenant = await tx.tenant.create({
       data: { id: tenant_id, name: shop_name },
     });
+    await seedDefaultDepartments(tx, tenant.id); // BE-13
 
     const shop = await tx.shop.create({
       data: {
@@ -122,6 +126,7 @@ export const shopRegister = async (
         email: owner.email,
         password: hashedPassword,
         role: "ADMIN",
+        isSuperAdmin: true, // shop owner
         status: "APPROVED",
       },
       select: {

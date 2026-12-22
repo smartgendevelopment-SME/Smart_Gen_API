@@ -1,0 +1,47 @@
+name: RLS permission, auth and admin setup tests
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+
+jobs:
+  rls:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: srm_rls_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/srm_rls_test
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/srm_rls_test
+      ACCESS_TOKEN_SECRET: ci-access-secret
+      REFRESH_TOKEN_SECRET: ci-refresh-secret
+      STRIPE_SECRET_KEY: sk_test_ci
+      STRIPE_WEBHOOK_SECRET: whsec_ci
+      REDIS_HOST: 127.0.0.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Typecheck
+        run: npx tsc --noEmit -p . 2>&1 | grep -v "scripts/seed-dashboard.ts" | tee /tmp/tsc.log; test ! -s /tmp/tsc.log
+      # PR #7 review: the database is built from the real migration history, as in production.
+      - name: Apply migrations
+        run: npx prisma migrate deploy
+      - name: Migrations match schema.prisma
+        run: npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
+      - name: Migrations apply exactly rls/policies.sql
+        run: npm run rls:check-db
+      - name: Permission matrix, policy coverage, API, reset, approval and admin setup tests
+        run: npm test

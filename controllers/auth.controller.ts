@@ -1,20 +1,27 @@
 import type { CookieOptions, Request, Response } from "express";
 import { ipKeyGenerator } from "express-rate-limit";
-import { signInSchema } from "@/validators/auth/auth.validator";
+import { legacyResetPasswordSchema, resetPasswordSchema, resetValidateQuerySchema, signInSchema } from "@/validators/auth/auth.validator";
 import { signIn as signInUser } from "@/services/auth/signIn.service";
 import { AuthError } from "@/utils/authErrors";
 import { logger } from "@/config/logger.config";
+import {
+  requestPasswordReset,
+  resetPassword as resetPasswordWithToken,
+  ResetError,
+  validateResetToken,
+  RESET_COOLDOWN_SECONDS,
+  ResetRateLimitError,
+} from "@/services/auth/passwordReset.service";
 import {
   createInitialAdminUser,
   getCurrentUser,
   getLegacyLoginUser,
   logoutSession,
   refreshSession,
-  requestPasswordReset,
-  completePasswordReset,
   updateCurrentUser,
 } from "@/services/auth/auth.service";
 import type { AuthRequest } from "@/types/auth.types";
+import { PasswordPolicyError, PasswordReusedError } from "@/services/auth/passwordChange.service";
 
 export const REFRESH_COOKIE = "refresh_token";
 
@@ -30,10 +37,14 @@ function refreshCookieOptions(expiresAt?: Date): CookieOptions {
   };
 }
 
-function clientIp(req: Request): string {
+/**
+ * Request details passed to the services. `ip` is the client address as Express resolved it (trust
+ * proxy) and is what audit rows store. `ipKey` groups IPv6 addresses by /56, so rotating within one
+ * allocation doesn't reset a counter; it is used only for rate limits and lockouts (PR #7 review).
+ */
+function requestCtx(req: Request): { ip: string; ipKey: string; userAgent?: string } {
   const ip = req.ip ?? req.socket.remoteAddress ?? "unknown";
-  // Groups IPv6 addresses by /56 so rotating within one allocation doesn't reset the counter.
-  return ip === "unknown" ? ip : ipKeyGenerator(ip);
+  return { ip, ipKey: ip === "unknown" ? ip : ipKeyGenerator(ip), userAgent: req.get("user-agent") };
 }
 
 /** POST /v1/auth/sign-in (BE-02) */
@@ -47,7 +58,7 @@ export const signIn = async (req: Request, res: Response) => {
   try {
     const result = await signInUser(
       { email: parsed.data.email, password: parsed.data.password, rememberMe: parsed.data.remember_me },
-      { ip: clientIp(req), userAgent: req.get("user-agent") },
+      requestCtx(req),
     );
 
     res.cookie(REFRESH_COOKIE, result.refreshToken, refreshCookieOptions(result.refreshExpiresAt));
@@ -91,7 +102,7 @@ export const login = async (req: Request, res: Response) => {
   try {
     const result = await signInUser(
       { email: parsed.data.email, password: parsed.data.password, rememberMe: parsed.data.remember_me },
-      { ip: clientIp(req), userAgent: req.get("user-agent") },
+      requestCtx(req),
     );
     const user = await getLegacyLoginUser(result.user.id);
     return res.status(200).json({
@@ -186,58 +197,103 @@ export const createInitialAdmin = async (req: Request, res: Response) => {
   }
 };
 
+/** POST /v1/auth/forgot-password (BE-03). Same response for known and unknown emails. */
 export const forgotPassword = async (req: Request, res: Response) => {
-  const { email } = req.body as { email?: string };
-  if (!email) {
-    return res.status(400).json({ success: false, message: "Email is required" });
+  const email = (req.body as { email?: unknown })?.email;
+  if (typeof email !== "string" || !email.trim() || email.length > 320) {
+    // 422 like every other validation error (PR #5 review).
+    return res.status(422).json({ success: false, code: "VALIDATION_ERROR", message: "email is required" });
   }
 
   try {
-    await requestPasswordReset(email);
+    await requestPasswordReset(email, requestCtx(req));
     return res.status(200).json({
       success: true,
-      message: "If an account with that email exists, a reset link has been sent.",
+      message: "If an account exists for that email, we've sent a link to reset your password.",
+      cooldown_seconds: RESET_COOLDOWN_SECONDS,
     });
   } catch (error: any) {
-    return res.status(error.status ?? 500).json({
-      success: false,
-      message: error.message ?? "Failed to process forgot password request",
-    });
+    if (error instanceof ResetRateLimitError) {
+      res.set("Retry-After", String(error.retryAfterSeconds));
+      return res.status(429).json({
+        success: false,
+        code: "TOO_MANY_REQUESTS",
+        message: "Please wait before requesting another reset link.",
+        retry_after_seconds: error.retryAfterSeconds,
+      });
+    }
+    logger.error({ err: error?.message }, "[ForgotPassword] unexpected failure");
+    return res.status(500).json({ success: false, code: "INTERNAL_ERROR", message: "Unexpected failure" });
   }
 };
 
+function sendResetError(res: Response, error: any, where: string) {
+  if (error instanceof ResetError) return res.status(error.status).json(error.toJSON());
+  logger.error({ err: error?.message }, `[Reset] ${where} unexpected failure`);
+  return res.status(500).json({ success: false, code: "INTERNAL_ERROR", message: "Unexpected failure" });
+}
+
+/** GET /v1/auth/reset/validate?token= (BE-04) */
+export const validateReset = async (req: Request, res: Response) => {
+  try {
+    const parsed = resetValidateQuerySchema.safeParse(req.query);
+    // A missing, repeated (?token=a&token=b) or oversized token is just an unusable link: 410.
+    const token = parsed.success ? parsed.data.token : "";
+    return res.status(200).json(await validateResetToken(token));
+  } catch (error) {
+    return sendResetError(res, error, "validate");
+  }
+};
+
+/** POST /v1/auth/reset { token, new_password } -> 204 (BE-04) */
+export const resetPasswordV2 = async (req: Request, res: Response) => {
+  const parsed = resetPasswordSchema.safeParse(req.body ?? {});
+  if (!parsed.success) return sendResetError(res, new ResetError("VALIDATION_ERROR"), "reset");
+  const { token, new_password } = parsed.data;
+  try {
+    await resetPasswordWithToken(token, new_password, requestCtx(req));
+    res.clearCookie(REFRESH_COOKIE, refreshCookieOptions());
+    return res.status(204).send();
+  } catch (error) {
+    return sendResetError(res, error, "reset");
+  }
+};
+
+/** Legacy POST /v1/auth/reset-password { token, password }. Same rules as /auth/reset; kept for older clients. */
 export const resetPassword = async (req: Request, res: Response) => {
-  const { token, password } = req.body as { token?: string; password?: string };
-  if (!token || !password) {
-    return res.status(400).json({ success: false, message: "Token and password are required" });
+  const parsed = legacyResetPasswordSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(422).json({ success: false, code: "VALIDATION_ERROR", message: "Token and password are required" });
   }
-
+  const { token, password } = parsed.data;
   try {
-    await completePasswordReset(token, password);
-    return res.status(200).json({
-      success: true,
-      message: "Password has been reset successfully",
-    });
-  } catch (error: any) {
-    return res.status(error.status ?? 500).json({
-      success: false,
-      message: error.message ?? "Failed to reset password",
-    });
+    await resetPasswordWithToken(token, password, requestCtx(req));
+    return res.status(200).json({ success: true, message: "Password has been reset successfully" });
+  } catch (error) {
+    return sendResetError(res, error, "reset-password");
   }
 };
+
 export const updateMe = async (req: AuthRequest, res: Response) => {
   if (!req.user) {
     return res.status(401).json({ success: false, message: "Authentication required" });
   }
 
   try {
-    const { fullName, password } = req.body;
-    const data = await updateCurrentUser(req.user.id, { fullName, password });
-    return res.status(200).json({ success: true, data });
+    const { fullName, password, current_password } = (req.body ?? {}) as { fullName?: string; password?: string; current_password?: string };
+    const { user, sessionsRevoked } = await updateCurrentUser(req.user.id, { fullName, password, currentPassword: current_password });
+    // A password change signs out everywhere, this session included: the client must sign in again.
+    if (sessionsRevoked) res.clearCookie(REFRESH_COOKIE, refreshCookieOptions());
+    return res.status(200).json({ success: true, data: user, sessions_revoked: sessionsRevoked });
   } catch (error: any) {
-    return res.status(error.status ?? 500).json({
+    if (error instanceof PasswordPolicyError || error instanceof PasswordReusedError) {
+      return res.status(error.status).json(error.toJSON());
+    }
+    const status = typeof error?.status === "number" ? error.status : 500;
+    return res.status(status).json({
       success: false,
-      message: error.message ?? "Failed to update profile",
+      ...(error?.code ? { code: error.code } : {}),
+      message: status === 500 ? "Failed to update profile" : error.message,
     });
   }
 };

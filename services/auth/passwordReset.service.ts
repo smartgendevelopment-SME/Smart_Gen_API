@@ -46,14 +46,19 @@ const NOW_UTC = `(now() AT TIME ZONE 'UTC')`;
  * email belongs to an account, so neither the response nor its timing reveals that.
  * The account lookup, token and email happen afterwards in the background.
  */
-export async function requestPasswordReset(rawEmail: string, ctx: { ip: string; userAgent?: string }): Promise<void> {
+export async function requestPasswordReset(
+  rawEmail: string,
+  ctx: { ip: string; ipKey?: string; userAgent?: string },
+): Promise<void> {
   const email = normaliseEmail(rawEmail);
+  // Limits count by ipKey (IPv6 grouped by /56); audit rows keep the real ip (PR #7 review).
+  const ipKey = ctx.ipKey ?? ctx.ip;
   const emailHash = hashEmail(email);
 
   await prisma.$transaction(async (tx) => {
     // Serialise requests per IP and per email, so parallel requests can't all pass the cooldown or
     // the hourly IP limit (PR #5 review). Always IP first, then email: one order, no deadlocks.
-    await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `pwreset-ip:${ctx.ip}`);
+    await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `pwreset-ip:${ipKey}`);
     await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `pwreset:${emailHash}`);
 
     const [limits] = await tx.$queryRawUnsafe<
@@ -76,7 +81,7 @@ export async function requestPasswordReset(rawEmail: string, ctx: { ip: string; 
                    WHERE ip = $2 AND created_at > ${NOW_UTC} - interval '1 hour'
                    ORDER BY created_at DESC LIMIT $5::int) recent) AS ip_retry`,
       emailHash,
-      ctx.ip,
+      ipKey,
       RESET_COOLDOWN_SECONDS,
       RESET_DAILY_LIMIT_PER_EMAIL,
       RESET_HOURLY_LIMIT_PER_IP,
@@ -94,7 +99,7 @@ export async function requestPasswordReset(rawEmail: string, ctx: { ip: string; 
       `INSERT INTO password_reset_requests (id, email_hash, ip, created_at) VALUES ($1, $2, $3, ${NOW_UTC})`,
       crypto.randomUUID(),
       emailHash,
-      ctx.ip,
+      ipKey,
     );
   }).catch(async (err) => {
     if (err instanceof ResetRateLimitError) {
@@ -117,7 +122,7 @@ export async function requestPasswordReset(rawEmail: string, ctx: { ip: string; 
   });
 }
 
-async function issueResetToken(email: string, emailHash: string, ctx: { ip: string; userAgent?: string }) {
+async function issueResetToken(email: string, emailHash: string, ctx: { ip: string; ipKey?: string; userAgent?: string }) {
   const audit = { event: "PASSWORD_RESET_REQUESTED" as const, emailHash, ip: ctx.ip, userAgent: ctx.userAgent };
 
   const user = await prisma.user.findUnique({

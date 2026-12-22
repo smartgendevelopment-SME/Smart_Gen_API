@@ -1,5 +1,4 @@
 import type { Request, Response } from "express";
-import { ipKeyGenerator } from "express-rate-limit";
 import { logger } from "@/config/logger.config";
 import type { RegistrationRequest } from "@/middlewares/registrationAuth.middleware";
 import { registrationRequestSchema, zodFieldErrors } from "@/validators/auth/registration.validator";
@@ -25,8 +24,8 @@ export const submitRequest = async (req: Request, res: Response) => {
   }
 
   try {
-    const ip = req.ip ? ipKeyGenerator(req.ip) : undefined;
-    const result = await submitRegistrationRequest(userId, key, parsed.data, { ip, userAgent: req.get("user-agent") });
+    // Audit stores the real client address (PR #7 review), not the /56 rate-limit key.
+    const result = await submitRegistrationRequest(userId, key, parsed.data, { ip: req.ip, userAgent: req.get("user-agent") });
     return res.status(result.httpStatus).json(result.body);
   } catch (error) {
     return sendError(res, error, "submit");

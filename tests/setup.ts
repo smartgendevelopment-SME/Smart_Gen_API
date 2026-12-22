@@ -5,7 +5,7 @@
 import "dotenv/config";
 
 if (!process.env.TEST_DATABASE_URL) {
-  throw new Error("Set TEST_DATABASE_URL to a disposable database (schema pushed and rls/policies.sql applied).");
+  throw new Error("Set TEST_DATABASE_URL to a disposable database built with `prisma migrate deploy`.");
 }
 process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
 process.env.NODE_ENV = "test";

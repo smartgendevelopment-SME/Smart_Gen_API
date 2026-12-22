@@ -134,8 +134,32 @@ function settingsJson(s: SettingsRow | null) {
     currency: s.currency,
     default_language: s.defaultLanguage,
     timezone: s.timezone,
+    /** true once invoices were issued: invoice_numbering, invoice_prefix, next_invoice_no are read-only */
+    invoice_settings_locked: Boolean(s.invoicingStartedAt),
     updated_at: s.updatedAt.toISOString(),
   };
+}
+
+/** Fields that end up in invoice numbers: fixed once the first numbered invoice is issued. */
+export const LOCKED_INVOICE_FIELDS = ["invoice_numbering", "invoice_prefix", "next_invoice_no"] as const;
+
+/**
+ * For the invoicing module: call in the transaction that issues the company's first numbered
+ * invoice. Idempotent. Creates the settings row with the defaults if the company never saved one.
+ */
+export async function markInvoicingStarted(tx: Prisma.TransactionClient, companyId: string): Promise<void> {
+  await tx.businessSettings.upsert({
+    where: { companyId },
+    create: { companyId, invoicingStartedAt: new Date() },
+    update: {},
+  });
+  await tx.businessSettings.updateMany({ where: { companyId, invoicingStartedAt: null }, data: { invoicingStartedAt: new Date() } });
+}
+
+/** True once the company has issued numbered invoices. */
+export async function invoicingStarted(db: Prisma.TransactionClient, companyId: string): Promise<boolean> {
+  const row = await db.businessSettings.findUnique({ where: { companyId }, select: { invoicingStartedAt: true } });
+  return Boolean(row?.invoicingStartedAt);
 }
 
 export async function getBusinessSettings(actor: AdminActor) {
@@ -169,6 +193,12 @@ export async function saveBusinessSettings(actor: AdminActor, input: BusinessSet
       if (before) {
         if (!input.updated_at) {
           throw new AdminError("VALIDATION_ERROR", { errors: [{ field: "updated_at", message: "Required when settings already exist" }] });
+        }
+        if (before.invoicingStartedAt) {
+          const now = plain(data);
+          const was = plain(before);
+          const changed = LOCKED_INVOICE_FIELDS.filter((f) => now[f] !== was[f]);
+          if (changed.length) throw new AdminError("INVOICE_SETTINGS_LOCKED", { fields: changed });
         }
         const updated = await tx.businessSettings.updateMany({ where: { companyId: actor.tenantId, updatedAt: new Date(input.updated_at) }, data });
         if (updated.count !== 1) throw new AdminError("STALE_UPDATE", { current_updated_at: before.updatedAt.toISOString() });

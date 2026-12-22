@@ -124,6 +124,11 @@ describe("Setup status is derived from the data", () => {
     assert.ok(step(r.body, "branches").completed_at);
     assert.equal((await audits(T3, "SETUP_STEP_COMPLETED")).length, 1);
     assert.equal((await audits(T3, "BRANCH_CREATED")).length, 1);
+
+    // PR #8 review: SETUP_STEP_COMPLETED is written once, when the step flips, not on every GET.
+    await call(OWNER_T3, "GET", "/admin/setup");
+    await call(OWNER_T3, "GET", "/admin/setup");
+    assert.equal((await audits(T3, "SETUP_STEP_COMPLETED")).length, 1);
   });
 
   test("A step goes back to todo when its data is removed (departments)", async () => {
@@ -195,6 +200,46 @@ describe("Company profile and business settings", () => {
   });
 });
 
+describe("Invoice numbering lock (PR #8 review)", () => {
+  test("once invoices exist, numbering, prefix, next number and branch invoice codes can't change; other settings can", async () => {
+    let cur = (await call(OWNER_T2, "GET", "/admin/business-settings")).body;
+    const base = { vat_rate: 18, invoice_numbering: "per_branch", invoice_prefix: "INV", next_invoice_no: 100, currency: "LKR", default_language: "en", timezone: "Asia/Colombo" };
+    const first = await call(OWNER_T2, "PUT", "/admin/business-settings", { ...base, ...(cur.updated_at ? { updated_at: cur.updated_at } : {}) });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.invoice_settings_locked, false);
+
+    const { markInvoicingStarted } = await import("@/services/admin/company.service");
+    await prisma.$transaction((tx) => markInvoicingStarted(tx, T2));
+    cur = (await call(OWNER_T2, "GET", "/admin/business-settings")).body;
+    assert.equal(cur.invoice_settings_locked, true);
+
+    for (const change of [{ invoice_numbering: "company" }, { invoice_prefix: "BILL" }, { next_invoice_no: 1 }]) {
+      const r = await call(OWNER_T2, "PUT", "/admin/business-settings", { ...base, ...change, updated_at: cur.updated_at });
+      assert.equal(r.status, 409, JSON.stringify(change));
+      assert.equal(r.body.code, "INVOICE_SETTINGS_LOCKED");
+      assert.deepEqual(r.body.fields, Object.keys(change));
+    }
+    const vat = await call(OWNER_T2, "PUT", "/admin/business-settings", { ...base, vat_rate: 15, updated_at: cur.updated_at });
+    assert.equal(vat.status, 200, "VAT and the other settings stay editable");
+
+    const branch = (await call(OWNER_T2, "GET", "/admin/branches")).body.items.find((b: any) => b.id === shopId("x"));
+    const inv = await call(OWNER_T2, "PATCH", `/admin/branches/${branch.id}`, { invoice_code: "ZZ9", updated_at: branch.updated_at });
+    assert.equal(inv.status, 409);
+    assert.equal(inv.body.code, "INVOICE_SETTINGS_LOCKED");
+    const name = await call(OWNER_T2, "PATCH", `/admin/branches/${branch.id}`, { name: "Renamed X", updated_at: branch.updated_at });
+    assert.equal(name.status, 200, "the branch name stays editable");
+  });
+
+  test("settings validation: VAT 0-100, 3-letter currency, IANA time zone, allowed language", async () => {
+    const base = { vat_rate: 18, invoice_numbering: "per_branch", invoice_prefix: "INV" };
+    for (const bad of [{ vat_rate: 100.01 }, { vat_rate: -1 }, { currency: "LK" }, { currency: "LKR1" }, { timezone: "Mars/Olympus" }, { default_language: "fr" }]) {
+      const r = await call(OWNER_T1, "PUT", "/admin/business-settings", { ...base, ...bad });
+      assert.equal(r.status, 422, JSON.stringify(bad));
+      assert.equal(r.body.code, "VALIDATION_ERROR");
+    }
+  });
+});
+
 describe("Company logo", () => {
   test("Given a 3 MB file, Then 413 FILE_TOO_LARGE", async () => {
     const big = Buffer.alloc(3 * 1024 * 1024, 1);
@@ -208,6 +253,15 @@ describe("Company logo", () => {
     const r = await upload(OWNER_T1, Buffer.from("<svg onload=alert(1)>"), "image/png");
     assert.equal(r.status, 415);
     assert.equal(r.body.code, "UNSUPPORTED_TYPE");
+  });
+
+  test("An SVG is refused with 415, whatever type it claims", async () => {
+    const svg = Buffer.from('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>');
+    for (const type of ["image/svg+xml", "image/png"]) {
+      const r = await upload(OWNER_T1, svg, type, "logo.svg");
+      assert.equal(r.status, 415, type);
+      assert.equal(r.body.code, "UNSUPPORTED_TYPE");
+    }
   });
 
   test("A JPEG with EXIF is stored as company/{id}/logo.png without metadata, behind a 1 h signed URL", async () => {
@@ -252,6 +306,12 @@ describe("Branches", () => {
     assert.equal(first.status, 201, JSON.stringify(first.body));
     const code = await call(OWNER_T1, "POST", "/admin/branches", { name: "Galle 2", code: "gal", invoice_code: "G2" });
     assert.equal(code.body.code, "BRANCH_CODE_TAKEN");
+    // PR #8 review: trimmed and case-insensitive.
+    const spaced = await call(OWNER_T1, "POST", "/admin/branches", { name: "Galle 4", code: "  Gal ", invoice_code: " g4 " });
+    assert.equal(spaced.status, 409);
+    assert.equal(spaced.body.code, "BRANCH_CODE_TAKEN");
+    const invSpaced = await call(OWNER_T1, "POST", "/admin/branches", { name: "Galle 5", code: "GAL5", invoice_code: " g " });
+    assert.equal(invSpaced.body.code, "INVOICE_CODE_TAKEN");
     const inv = await call(OWNER_T1, "POST", "/admin/branches", { name: "Galle 3", code: "GAL3", invoice_code: "g" });
     assert.equal(inv.body.code, "INVOICE_CODE_TAKEN");
     // Another company may use the same codes.
@@ -310,6 +370,29 @@ describe("Invitations", () => {
     const again = await call(null, "POST", "/invitations/accept", { token: tok, full_name: "Someone Else", password: PASSWORD });
     assert.equal(again.status, 410);
     assert.equal(again.body.code, "INVITE_INVALID");
+  });
+
+  test("Accept takes role, branch and email only from the invitation; two parallel accepts: exactly one succeeds", async () => {
+    const to = "kandy.tech@rlsa.test";
+    const sent = mails.length;
+    const inv = await call(ADMIN_A, "POST", "/admin/invitations", { email: to, role: "technician", branch_id: shopId("a") });
+    assert.equal(inv.status, 201, JSON.stringify(inv.body));
+    const tok = await inviteToken(to, sent);
+
+    for (const extra of [{ role: "admin" }, { branch_id: shopId("b") }, { email: "someone@else.test" }]) {
+      const r = await call(null, "POST", "/invitations/accept", { token: tok, full_name: "Kandy Tech", password: PASSWORD, ...extra });
+      assert.equal(r.status, 422, JSON.stringify(extra));
+    }
+
+    const [a, b] = await Promise.all([
+      call(null, "POST", "/invitations/accept", { token: tok, full_name: "Kandy Tech", password: PASSWORD }),
+      call(null, "POST", "/invitations/accept", { token: tok, full_name: "Kandy Tech", password: PASSWORD }),
+    ]);
+    assert.equal([a, b].filter((r) => r.status === 201).length, 1, `${a.status} ${b.status}`);
+    const loser = a.status === 201 ? b : a;
+    assert.ok(["INVITE_INVALID", "USER_EXISTS"].includes(loser.body.code), JSON.stringify(loser.body));
+    const users = (await db.query(`SELECT role, "shopId", status FROM "User" WHERE email = $1`, [to])).rows;
+    assert.deepEqual(users, [{ role: "TECHNICIAN", shopId: shopId("a"), status: "APPROVED" }]);
   });
 
   test("One open invite per email + branch; revoke and resend invalidate the old link", async () => {

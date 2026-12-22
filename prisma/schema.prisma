@@ -989,6 +989,9 @@ model BusinessSettings {
   currency         String   @default("LKR") @db.Char(3)
   defaultLanguage  String   @default("en") @map("default_language")
   timezone         String   @default("Asia/Colombo")
+  /// Set when the first numbered invoice is issued (markInvoicingStarted). From then on the
+  /// numbering fields here and the branches' invoice codes can't change (PR #8 review).
+  invoicingStartedAt DateTime? @map("invoicing_started_at")
   createdAt        DateTime @default(now()) @map("created_at")
   updatedAt        DateTime @default(now()) @updatedAt @map("updated_at")
 

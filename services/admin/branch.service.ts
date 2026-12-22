@@ -5,6 +5,7 @@ import { diff, writeAdminAudit } from "@/services/admin/adminAudit.service";
 import { syncSetupSteps } from "@/services/admin/setup.service";
 import { generateUniqueShopCode } from "@/services/shop/shop.service";
 import { assertBranchAdmin, type AdminActor } from "@/services/admin/adminAccess.service";
+import { invoicingStarted } from "@/services/admin/company.service";
 import type { CreateBranchInput, UpdateBranchInput } from "@/validators/admin/setup.validator";
 
 /** Repair statuses that count as an open job (the device is still with the shop). */
@@ -130,6 +131,11 @@ export async function updateBranch(actor: AdminActor, branchId: string, input: U
         if (openJobs > 0) throw new AdminError("BRANCH_IN_USE", { open_jobs: openJobs });
         const otherActive = await tx.shop.count({ where: { tenantId: actor.tenantId, isActive: true, id: { not: branchId } } });
         if (otherActive === 0) throw new AdminError("LAST_ACTIVE_BRANCH");
+      }
+
+      // The invoice code is part of every invoice number of this branch (PR #8 review).
+      if (input.invoice_code !== undefined && input.invoice_code !== before.invoiceCode && (await invoicingStarted(tx, actor.tenantId))) {
+        throw new AdminError("INVOICE_SETTINGS_LOCKED", { fields: ["invoice_code"] });
       }
 
       await assertCodesFree(tx, actor.tenantId, branchId, input.code, input.invoice_code);

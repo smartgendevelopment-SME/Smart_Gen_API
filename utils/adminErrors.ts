@@ -16,6 +16,10 @@ export const ADMIN_ERRORS = {
   BRANCH_CODE_TAKEN: { status: 409, message: "Another branch of this company already uses this code" },
   INVOICE_CODE_TAKEN: { status: 409, message: "Another branch of this company already uses this invoice code" },
   BRANCH_IN_USE: { status: 409, message: "This branch still has open jobs" },
+  INVOICE_SETTINGS_LOCKED: {
+    status: 409,
+    message: "Invoices have already been issued, so the invoice numbering and invoice codes can't be changed",
+  },
   LAST_ACTIVE_BRANCH: { status: 409, message: "A company needs at least one active branch" },
   DEPARTMENT_EXISTS: { status: 409, message: "A department with this key already exists" },
   DEPARTMENT_IN_USE: { status: 409, message: "This department still has members or open invitations" },

@@ -6,6 +6,7 @@
 import crypto from "crypto";
 import bcrypt from "bcrypt";
 import { Prisma, type UserRole } from "@prisma/client";
+import { env } from "@/config/env";
 import { prisma } from "@/db/prisma";
 import { runAsSystem } from "@/db/rlsContext";
 import { logger } from "@/config/logger.config";
@@ -68,7 +69,7 @@ async function inviteJson(rows: InviteRow[]) {
 const newToken = () => crypto.randomBytes(32).toString("base64url");
 const expiry = () => new Date(Date.now() + INVITE_TTL_DAYS * 24 * 60 * 60 * 1000);
 const acceptUrl = (token: string) =>
-  `${(process.env.FRONTEND_URL ?? process.env.APP_URL ?? "").replace(/\/+$/, "")}/auth/accept-invite?token=${encodeURIComponent(token)}`;
+  `${env.FRONTEND_URL.replace(/\/+$/, "")}/auth/accept-invite?token=${encodeURIComponent(token)}`;
 
 /** 50 invitation emails (new + resent) per company per rolling 24 h. Call inside the transaction, after the lock. */
 async function assertDailyLimit(tx: Prisma.TransactionClient, companyId: string) {

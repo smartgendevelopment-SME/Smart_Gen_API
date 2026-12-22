@@ -1,9 +1,20 @@
 # ERD change log
 
 Every schema change to the data model, newest first. Each entry names the ticket, the migration
-that applies it and what changed. Migrations are applied by hand with psql (see the migration
-folder); databases built with `prisma db push` also need `prisma/sql/extra-constraints.sql`
-and `rls/policies.sql`.
+that applies it and what changed. Migrations are applied by hand with psql, in name order (see the
+migration folder). CI builds its database with `prisma migrate deploy` and checks it against
+`schema.prisma` and `rls/policies.sql`.
+
+---
+
+## 2026-12-14 · BE-13 review fixes (PR #8)
+
+Migration: `prisma/migrations/20261214130000_admin_setup_review/migration.sql`
+
+| Table | Change | Rules |
+|---|---|---|
+| `business_settings` | added invoicing_started_at (nullable) | Set by the invoicing module when the first numbered invoice is issued. From then on invoice_numbering, invoice_prefix, next_invoice_no and every branch's invoice_code are read-only (409 INVOICE_SETTINGS_LOCKED). |
+| `company_setup_steps` | backfill for companies that existed before BE-13 | completed_at recorded for steps their data already completes, so the first GET /admin/setup doesn't audit them all at once. No business_settings row is created: that step waits for the admin to save. |
 
 ---
 

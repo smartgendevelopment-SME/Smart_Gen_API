@@ -13,7 +13,7 @@ import {
 import {
   createInitialAdminUser,
   getCurrentUser,
-  loginUser,
+  getLegacyLoginUser,
   logoutSession,
   refreshSession,
   updateCurrentUser,
@@ -74,26 +74,43 @@ export const signIn = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Legacy POST /v1/auth/login, kept for existing clients. Runs the BE-02 sign-in (lockout, account
+ * state checks, audit) and returns the old body: { success, user, accessToken, refreshToken }.
+ * No cookie is set: these clients send the refresh token in the body. Accepts remember_me or
+ * rememberMe. Errors use the sign-in codes (401 INVALID_CREDENTIALS, 403 ACCOUNT_*, 429 ...).
+ */
 export const login = async (req: Request, res: Response) => {
-  const { email, password } = req.body as { email?: string; password?: string };
-  if (!email || !password) {
-    console.log(`[LoginController] Missing credentials`);
-    return res.status(400).json({ success: false, message: "email and password are required" });
+  const raw = (req.body ?? {}) as Record<string, unknown>;
+  const parsed = signInSchema.safeParse({
+    email: raw.email,
+    password: raw.password,
+    remember_me: raw.remember_me ?? raw.rememberMe ?? false,
+  });
+  if (!parsed.success) {
+    // Legacy clients were built against 400 here; /sign-in returns 422.
+    return res.status(400).json(new AuthError("VALIDATION_ERROR").toJSON());
   }
 
   try {
-    const { user, tokens } = await loginUser(email, password);
-    return res.status(200).json({ 
-      success: true, 
-      user, 
-      accessToken: tokens.accessToken,
-      refreshToken: tokens.refreshToken 
+    const result = await signInUser(
+      { email: parsed.data.email, password: parsed.data.password, rememberMe: parsed.data.remember_me },
+      { ip: clientIp(req), userAgent: req.get("user-agent") },
+    );
+    const user = await getLegacyLoginUser(result.user.id);
+    return res.status(200).json({
+      success: true,
+      user,
+      accessToken: result.session.access_token,
+      refreshToken: result.refreshToken,
     });
   } catch (error: any) {
-    return res.status(error.status ?? 500).json({
-      success: false,
-      message: error.message ?? "Unexpected failure",
-    });
+    if (error instanceof AuthError) {
+      if (error.details?.retry_after_seconds) res.set("Retry-After", String(error.details.retry_after_seconds));
+      return res.status(error.status).json(error.toJSON());
+    }
+    logger.error({ err: error?.message }, "[Login] unexpected failure");
+    return res.status(500).json({ success: false, code: "INTERNAL_ERROR", message: "Unexpected failure" });
   }
 };
 

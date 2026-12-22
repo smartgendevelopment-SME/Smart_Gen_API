@@ -37,3 +37,33 @@ export const signInIpRateLimiter = rateLimit({
     res.status(err.status).json(err.toJSON());
   },
 });
+
+const REGISTER_IP_WINDOW_MS = 15 * 60 * 1000;
+
+function createRegisterRateLimiter(prefix: string, envVar: string, defaultLimit: number) {
+  return rateLimit({
+    windowMs: REGISTER_IP_WINDOW_MS,
+    limit: () => Number(process.env[envVar] ?? defaultLimit),
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req: Request) => `${prefix}:${ipKeyGenerator(req.ip ?? "unknown")}`,
+    handler: (req, res) => {
+      const resetTime = (req as any).rateLimit?.resetTime as Date | undefined;
+      const seconds = Math.max(
+        1,
+        Math.ceil(((resetTime?.getTime() ?? Date.now() + REGISTER_IP_WINDOW_MS) - Date.now()) / 1000),
+      );
+      res.set("Retry-After", String(seconds));
+      res.status(429).json({
+        success: false,
+        code: "TOO_MANY_ATTEMPTS",
+        message: "Too many requests, please try again later.",
+        retry_after_seconds: seconds,
+      });
+    },
+  });
+}
+
+export const registerAccountRateLimiter = createRegisterRateLimiter("register-account", "REGISTER_ACCOUNT_IP_LIMIT", 10);
+export const registerVerifyRateLimiter = createRegisterRateLimiter("register-verify", "REGISTER_VERIFY_IP_LIMIT", 15);
+export const registerResendRateLimiter = createRegisterRateLimiter("register-resend", "REGISTER_RESEND_IP_LIMIT", 10);

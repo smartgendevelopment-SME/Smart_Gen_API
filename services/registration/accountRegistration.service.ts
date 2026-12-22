@@ -29,7 +29,10 @@ function generateOtpCode(): string {
 }
 
 function hashOtpCode(code: string): string {
-  return sha256Base64Url(code);
+  return crypto
+    .createHmac("sha256", env.ACCESS_TOKEN_SECRET)
+    .update(code)
+    .digest("base64url");
 }
 
 function verifyOtpHash(code: string, expectedHash: string): boolean {

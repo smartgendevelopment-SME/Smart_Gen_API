@@ -12,6 +12,9 @@ export function authenticate(req: Request, res: Response, next: NextFunction) {
 
   try {
     const claims = verifyAccessToken(token);
+    if (!claims.tenantId) {
+      return res.status(401).json({ success: false, message: "Invalid or expired token" });
+    }
     (req as AuthRequest).user = {
       id: claims.sub,
       email: claims.email,

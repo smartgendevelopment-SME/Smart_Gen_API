@@ -2,13 +2,18 @@ import { Router } from "express";
 import { createAccount, resendCode, verifyEmail } from "@/controllers/register.controller";
 import { authenticateRegistration } from "@/middlewares/registrationAuth.middleware";
 import { requestStatus, submitRequest } from "@/controllers/registration.controller";
+import {
+  registerAccountRateLimiter,
+  registerResendRateLimiter,
+  registerVerifyRateLimiter,
+} from "@/middlewares/rateLimit.middleware";
 
 const router = Router();
 
 // BE-05: Public account registration & email verification
-router.post("/account", createAccount);
-router.post("/verify", verifyEmail);
-router.post("/resend", resendCode);
+router.post("/account", registerAccountRateLimiter, createAccount);
+router.post("/verify", registerVerifyRateLimiter, verifyEmail);
+router.post("/resend", registerResendRateLimiter, resendCode);
 
 // BE-07: Uses the registration token from /auth/sign-in, not a normal access token.
 router.post("/request", authenticateRegistration, submitRequest);

@@ -1,5 +1,4 @@
 import type { Request, Response } from "express";
-import { ipKeyGenerator } from "express-rate-limit";
 import { logger } from "@/config/logger.config";
 import {
   getPasswordPolicyViolations,
@@ -28,7 +27,7 @@ function sendError(res: Response, error: unknown, where: string) {
 }
 
 function getClientIp(req: Request): string | undefined {
-  return req.ip ? ipKeyGenerator(req.ip) : undefined;
+  return req.ip || undefined;
 }
 
 /** POST /api/v1/register/account */

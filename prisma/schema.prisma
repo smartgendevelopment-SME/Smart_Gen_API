@@ -17,6 +17,8 @@ enum UserRole {
 }
 
 enum UserStatus {
+  /// Self-registered (BE-05), email not yet verified
+  UNVERIFIED
   /// Signed up, has not submitted a registration request yet
   REGISTERED
   PENDING
@@ -26,6 +28,8 @@ enum UserStatus {
 }
 
 enum AuthAuditEvent {
+  ACCOUNT_CREATED
+  EMAIL_VERIFIED
   LOGIN_SUCCESS
   LOGIN_FAILED
   LOGIN_LOCKED
@@ -155,33 +159,36 @@ model Shop {
 }
 
 model User {
-  id              String   @id @default(cuid())
-  tenantId        String
-  shopId          String?
-  fullName        String
-  name            String?
-  staffDisplayId  String?
-  email           String?  @unique
-  phone           String?  @unique
-  password        String
-  role            UserRole @default(TECHNICIAN)
-  specialties     String[] @default([])
-  isActive        Boolean  @default(true)
-  isEmailVerified Boolean  @default(false)
+  id                String     @id @default(cuid())
+  tenantId          String?
+  shopId            String?
+  fullName          String
+  name              String?
+  staffDisplayId    String?
+  email             String?    @unique
+  phone             String?    @unique
+  password          String
+  role              UserRole   @default(TECHNICIAN)
+  specialties       String[]   @default([])
+  isActive          Boolean    @default(true)
+  isEmailVerified   Boolean    @default(false)
+  emailVerifiedAt   DateTime?  @map("email_verified_at")
   /// Account lifecycle used by sign-in. Kept in sync with isActive.
-  status          UserStatus @default(PENDING)
-  twoFactorEnabled Boolean @default(false)
-  twoFactorSecret  String?
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
+  status            UserStatus @default(PENDING)
+  preferredLanguage String     @default("en") @map("preferred_language")
+  twoFactorEnabled  Boolean    @default(false)
+  twoFactorSecret   String?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
 
-  tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant                  Tenant?                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   shop                    Shop?                    @relation(fields: [shopId], references: [id], onDelete: SetNull)
-  assignedTasks     Task[]   @relation("AssignedTasks")
-  createdTasks      Task[]   @relation("CreatedTasks")
+  assignedTasks           Task[]                   @relation("AssignedTasks")
+  createdTasks            Task[]                   @relation("CreatedTasks")
   repairs                 Repair[]
   refreshTokens           RefreshToken[]
   emailVerificationTokens EmailVerificationToken[]
+  emailVerifications      EmailVerification[]
   passwordResetTokens     PasswordResetToken[]
   emailLogs               EmailLog[]
   repairPartsUsed         RepairPartsUsed[]
@@ -718,6 +725,24 @@ model StaffRole {
   @@index([shopId])
 }
 
+/// 6-digit email verification OTPs (hashed, 10-min expiry, max 5 attempts).
+model EmailVerification {
+  id          String    @id @default(cuid())
+  userId      String    @map("user_id")
+  codeHash    String    @map("code_hash")
+  expiresAt   DateTime  @map("expires_at")
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5) @map("max_attempts")
+  isResend    Boolean   @default(false) @map("is_resend")
+  usedAt      DateTime? @map("used_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("email_verifications")
+}
+
 /// Failed sign-in counter per (email, IP). 5 failures in 15 min -> locked for 15 min.
 model LoginAttempt {
   id          String    @id @default(cuid())
@@ -732,7 +757,7 @@ model LoginAttempt {
   @@map("login_attempts")
 }
 
-/// Sign-in audit trail. Never stores passwords; email is stored only as an HMAC.
+/// Auth, sign-in & registration audit trail. Never stores passwords or raw emails (HMAC hash only).
 model AuthAuditLog {
   id        String         @id @default(cuid())
   event     AuthAuditEvent

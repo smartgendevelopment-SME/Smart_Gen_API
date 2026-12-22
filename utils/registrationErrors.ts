@@ -1,5 +1,6 @@
 /**
- * Error code catalogue for registration requests (BE-07). The FE switches on `code`, never on `message`.
+ * Error code catalogue for self-registration, email verification (BE-05), and registration requests (BE-07).
+ * The FE switches on `code`, never on `message`.
  */
 export const REGISTRATION_ERRORS = {
   IDEMPOTENCY_KEY_REQUIRED: { status: 400, message: "Idempotency-Key header is required" },
@@ -10,12 +11,30 @@ export const REGISTRATION_ERRORS = {
   INVITE_REQUIRED: { status: 403, message: "An invitation is required to request the Admin role" },
   INVITE_INVALID: { status: 403, message: "Invitation is invalid, expired or already used" },
   REGISTRATION_CLOSED: { status: 403, message: "This branch is not accepting registrations" },
+  USER_NOT_FOUND: { status: 404, message: "User not found" },
   BRANCH_NOT_FOUND: { status: 404, message: "Branch not found for this company" },
+  EMAIL_EXISTS: { status: 409, message: "An account with this email already exists" },
+  PHONE_EXISTS: { status: 409, message: "An account with this phone number already exists" },
+  EMAIL_ALREADY_VERIFIED: { status: 409, message: "Email address is already verified" },
   REQUEST_EXISTS: { status: 409, message: "You already have a pending or approved registration request" },
+  CODE_EXPIRED: { status: 410, message: "Verification code has expired. Please request a new code." },
   VALIDATION_ERROR: { status: 422, message: "Some fields are invalid" },
+  PASSWORD_POLICY: {
+    status: 422,
+    message: "Password does not meet security requirements",
+  },
+  CODE_INVALID: { status: 422, message: "Invalid verification code" },
   IDEMPOTENCY_KEY_MISMATCH: {
     status: 422,
     message: "This Idempotency-Key was already used with a different request body",
+  },
+  TOO_MANY_ATTEMPTS: {
+    status: 429,
+    message: "Too many failed attempts. Please request a new verification code.",
+  },
+  COOLDOWN_ACTIVE: {
+    status: 429,
+    message: "Please wait before requesting another verification code.",
   },
 } as const;
 

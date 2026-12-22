@@ -173,16 +173,17 @@ export async function refreshSession(refreshToken: string) {
   }
 
   const user = stored.user;
-  // Blocked/disabled users must not keep a session alive through refresh.
-  if (!user.isActive || user.status !== "APPROVED") {
+  // Blocked/disabled/unassigned users must not keep a session alive through refresh.
+  if (!user.isActive || user.status !== "APPROVED" || !user.tenantId) {
     throw { status: 401, message: "Refresh token is no longer valid" };
   }
+  const tenantId = user.tenantId;
   const tokens = await createTokensForUser(
     {
       id: user.id,
       email: user.email ?? "",
       role: user.role,
-      tenantId: user.tenantId,
+      tenantId,
       shopId: user.shopId,
     },
     stored.absoluteExpiresAt
@@ -191,7 +192,7 @@ export async function refreshSession(refreshToken: string) {
           accessExpiresInSeconds: SIGN_IN_ACCESS_TTL_SECONDS,
           extraAccessClaims: {
             app_role: user.role,
-            branch_ids: (await getUserBranches(user)).map((b) => b.id),
+            branch_ids: (await getUserBranches({ role: user.role, tenantId, shopId: user.shopId })).map((b) => b.id),
           },
         }
       : {},

@@ -41,7 +41,9 @@ export async function requestPasswordReset(rawEmail: string, ctx: { ip: string; 
   const emailHash = hashEmail(email);
 
   await prisma.$transaction(async (tx) => {
-    // Serialise requests for the same email, so two parallel requests can't both pass the cooldown.
+    // Serialise requests per IP and per email, so parallel requests can't all pass the cooldown or
+    // the hourly IP limit (PR #5 review). Always IP first, then email: one order, no deadlocks.
+    await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `pwreset-ip:${ctx.ip}`);
     await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `pwreset:${emailHash}`);
 
     const [limits] = await tx.$queryRawUnsafe<
@@ -56,13 +58,13 @@ export async function requestPasswordReset(rawEmail: string, ctx: { ip: string; 
          (SELECT CEIL(EXTRACT(EPOCH FROM (min(created_at) + interval '24 hours' - ${NOW_UTC})))::int
             FROM (SELECT created_at FROM password_reset_requests
                    WHERE email_hash = $1 AND created_at > ${NOW_UTC} - interval '24 hours'
-                   ORDER BY created_at DESC LIMIT $4) recent) AS day_retry,
+                   ORDER BY created_at DESC LIMIT $4::int) recent) AS day_retry,
          (SELECT count(*)::int FROM password_reset_requests
            WHERE ip = $2 AND created_at > ${NOW_UTC} - interval '1 hour') AS ip_count,
          (SELECT CEIL(EXTRACT(EPOCH FROM (min(created_at) + interval '1 hour' - ${NOW_UTC})))::int
             FROM (SELECT created_at FROM password_reset_requests
                    WHERE ip = $2 AND created_at > ${NOW_UTC} - interval '1 hour'
-                   ORDER BY created_at DESC LIMIT $5) recent) AS ip_retry`,
+                   ORDER BY created_at DESC LIMIT $5::int) recent) AS ip_retry`,
       emailHash,
       ctx.ip,
       RESET_COOLDOWN_SECONDS,
@@ -153,6 +155,17 @@ async function issueResetToken(email: string, emailHash: string, ctx: { ip: stri
     language: latestRequest?.preferredLanguage ?? "en",
     expiresInMinutes: RESET_TOKEN_TTL_MINUTES,
   }).catch((e) => logger.warn({ err: e?.message, userId: user.id }, "[PasswordReset] email failed"));
+}
+
+/** Request rows are needed for 24 hours (limits); kept 30 days for investigating abuse, then deleted. */
+export const RESET_REQUEST_RETENTION_DAYS = 30;
+
+/** Deletes old password_reset_requests rows (they hold the raw client IP). Run daily (jobs/authCleanup.job.ts). */
+export async function purgeOldResetRequests(): Promise<number> {
+  return prisma.$executeRawUnsafe(
+    `DELETE FROM password_reset_requests WHERE created_at < ${NOW_UTC} - ($1::int * interval '1 day')`,
+    RESET_REQUEST_RETENTION_DAYS,
+  );
 }
 
 // ── BE-04: validate link + reset password ────────────────────────────────

@@ -15,8 +15,8 @@ type Actor = {
 };
 
 /** The caller, re-read from the database (the JWT may be stale). Must be an active, approved user. */
-async function loadActor(actorId: string): Promise<Actor> {
-  const actor = await prisma.user.findUnique({
+async function loadActor(actorId: string, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<Actor> {
+  const actor = await db.user.findUnique({
     where: { id: actorId },
     select: { id: true, role: true, tenantId: true, shopId: true, isSuperAdmin: true, status: true, isActive: true },
   });
@@ -24,21 +24,41 @@ async function loadActor(actorId: string): Promise<Actor> {
   return actor;
 }
 
-/** Loads a request the actor may act on: 404 outside their company, 403 outside their branches. */
-async function loadRequestForAdmin(actor: Actor, requestId: string) {
-  const request = await prisma.staffRegistrationRequest.findUnique({ where: { id: requestId } });
-  if (!request || request.tenantId !== actor.tenantId) throw new RegistrationError("REQUEST_NOT_FOUND");
+/**
+ * Inside the approve/reject transaction (PR #4 review): locks the request row, so two admins (or two
+ * clicks) can't both act on it, then re-checks the admin with the same lock held: the actor row is
+ * locked FOR SHARE, so a parallel demotion or disable waits for this decision or happens first and
+ * is seen here. Same answers as before the lock: 404 outside the company, 403 outside the admin's
+ * branches, 409 when the request is no longer pending.
+ */
+async function lockRequestForAdmin(tx: Prisma.TransactionClient, actorId: string, requestId: string) {
+  await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${actorId} FOR SHARE`;
+  const actor = await loadActor(actorId, tx);
 
-  const adminOf = await getAdminBranchIds(actor);
+  const locked = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT id FROM staff_registration_requests WHERE id = ${requestId} FOR UPDATE`;
+  if (locked.length === 0) throw new RegistrationError("REQUEST_NOT_FOUND");
+  const request = await tx.staffRegistrationRequest.findUniqueOrThrow({ where: { id: requestId } });
+  if (request.tenantId !== actor.tenantId) throw new RegistrationError("REQUEST_NOT_FOUND");
+
+  const adminOf = await getAdminBranchIds(actor, tx);
   if (adminOf !== "all" && !adminOf.includes(request.shopId)) throw new RegistrationError("NOT_BRANCH_ADMIN");
-  return request;
+  if (request.status !== "PENDING") throw new RegistrationError("INVALID_STATE");
+  return { actor, request };
 }
 
-/** Row lock so two admins (or two clicks) can't both act on the same request. */
-async function lockPendingRequest(tx: Prisma.TransactionClient, requestId: string) {
-  const rows = await tx.$queryRaw<Array<{ status: string }>>`
-    SELECT status::text AS status FROM staff_registration_requests WHERE id = ${requestId} FOR UPDATE`;
-  if (rows[0]?.status !== "PENDING") throw new RegistrationError("INVALID_STATE");
+/**
+ * The applicant must still be waiting: a user disabled (or otherwise changed) after submitting is
+ * not re-enabled by an approval. Conditional update, so it also holds against parallel changes.
+ */
+async function moveApplicant(
+  tx: Prisma.TransactionClient,
+  userId: string,
+  data: Prisma.UserUpdateManyMutationInput & { shopId?: string },
+) {
+  const moved = await tx.user.updateMany({ where: { id: userId, status: "PENDING" }, data });
+  if (moved.count !== 1) throw new RegistrationError("APPLICANT_NOT_PENDING");
+  return tx.user.findUniqueOrThrow({ where: { id: userId }, select: { id: true, email: true, fullName: true } });
 }
 
 const lower = (v: string) => v.toLowerCase();
@@ -116,13 +136,19 @@ export async function listRegistrations(
 // ── Approve ───────────────────────────────────────────────────────────────
 
 export async function approveRegistration(actorId: string, requestId: string, roleKey?: UserRole) {
-  const actor = await loadActor(actorId);
-  const request = await loadRequestForAdmin(actor, requestId);
-  const role: UserRole = roleKey ?? request.role;
   const now = new Date();
 
-  const applicant = await prisma.$transaction(async (tx) => {
-    await lockPendingRequest(tx, request.id);
+  const { applicant, request, role } = await prisma.$transaction(async (tx) => {
+    const { actor, request } = await lockRequestForAdmin(tx, actorId, requestId);
+    const role: UserRole = roleKey ?? request.role;
+
+    // PR #4 review: ADMIN is never granted by a branch admin on their own say-so. Allowed only for
+    // the company owner, or when the applicant asked for ADMIN with a valid invitation (BE-07).
+    if (role === "ADMIN" && !actor.isSuperAdmin && !(request.role === "ADMIN" && request.invitationId)) {
+      throw new RegistrationError("ADMIN_ROLE_NOT_ALLOWED");
+    }
+
+    const user = await moveApplicant(tx, request.userId, { status: "APPROVED", isActive: true, role, shopId: request.shopId });
 
     await tx.staffRegistrationRequest.update({
       where: { id: request.id },
@@ -142,12 +168,6 @@ export async function approveRegistration(actorId: string, requestId: string, ro
       update: { role, grantedById: actor.id, grantedAt: now },
     });
 
-    const user = await tx.user.update({
-      where: { id: request.userId },
-      data: { status: "APPROVED", isActive: true, role, shopId: request.shopId },
-      select: { id: true, email: true, fullName: true },
-    });
-
     // Audit is part of the transaction: no approval without an audit entry.
     await tx.authAuditLog.create({
       data: {
@@ -159,7 +179,7 @@ export async function approveRegistration(actorId: string, requestId: string, ro
         reason: `request=${request.id};branch=${request.shopId};role=${role};requested_role=${request.role}`,
       },
     });
-    return user;
+    return { applicant: user, request, role };
   });
 
   notifyApplicant(applicant, { approved: true, role, shopId: request.shopId });
@@ -169,22 +189,16 @@ export async function approveRegistration(actorId: string, requestId: string, ro
 // ── Reject ────────────────────────────────────────────────────────────────
 
 export async function rejectRegistration(actorId: string, requestId: string, reason: string) {
-  const actor = await loadActor(actorId);
-  const request = await loadRequestForAdmin(actor, requestId);
   const now = new Date();
 
-  const applicant = await prisma.$transaction(async (tx) => {
-    await lockPendingRequest(tx, request.id);
+  const { applicant, request } = await prisma.$transaction(async (tx) => {
+    const { actor, request } = await lockRequestForAdmin(tx, actorId, requestId);
+
+    const user = await moveApplicant(tx, request.userId, { status: "REJECTED", isActive: false });
 
     await tx.staffRegistrationRequest.update({
       where: { id: request.id },
       data: { status: "REJECTED", reviewedAt: now, reviewedById: actor.id, rejectReason: reason },
-    });
-
-    const user = await tx.user.update({
-      where: { id: request.userId },
-      data: { status: "REJECTED", isActive: false },
-      select: { id: true, email: true, fullName: true },
     });
 
     await tx.authAuditLog.create({
@@ -197,7 +211,7 @@ export async function rejectRegistration(actorId: string, requestId: string, rea
         reason: `request=${request.id};branch=${request.shopId};requested_role=${request.role}`,
       },
     });
-    return user;
+    return { applicant: user, request };
   });
 
   notifyApplicant(applicant, { approved: false, reason, shopId: request.shopId });

@@ -151,6 +151,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
           password: hashedPassword,
           role: "ADMIN",
           isSuperAdmin: true, // shop owner
+          status: "APPROVED",
           isEmailVerified: true,
           isActive: true
         }

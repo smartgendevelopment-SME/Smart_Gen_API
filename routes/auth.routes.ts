@@ -1,13 +1,17 @@
-import { loginRateLimiter } from "@/middlewares/rateLimit.middleware";
+import { signInIpRateLimiter } from "@/middlewares/rateLimit.middleware";
 import { authenticate } from "@/middlewares/auth.middleware";
-import { createInitialAdmin, login, logout, me, refresh, forgotPassword, resetPassword, updateMe } from "@/controllers/auth.controller";
+import { requireAllowedOriginForCookie } from "@/middlewares/originCheck.middleware";
+import { createInitialAdmin, signIn, login, logout, me, refresh, forgotPassword, resetPassword, updateMe, REFRESH_COOKIE } from "@/controllers/auth.controller";
 import { Router } from "express";
 
 const router = Router();
+const cookieOrigin = requireAllowedOriginForCookie(REFRESH_COOKIE);
 
-router.post("/login", loginRateLimiter, login);
-router.post("/refresh", refresh);
-router.post("/logout", logout);
+router.post("/sign-in", signInIpRateLimiter, signIn);
+// Legacy: same checks as /sign-in (lockout, account state, audit, IP limit), old response shape.
+router.post("/login", signInIpRateLimiter, login);
+router.post("/refresh", cookieOrigin, refresh);
+router.post("/logout", cookieOrigin, logout);
 router.get("/me", authenticate, me);
 router.patch("/me", authenticate, updateMe);
 router.post("/init-admin", createInitialAdmin);
@@ -15,4 +19,3 @@ router.post("/forgot-password", forgotPassword);
 router.post("/reset-password", resetPassword);
 
 export default router;
-

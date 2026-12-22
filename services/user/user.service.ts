@@ -1,5 +1,6 @@
 import { prisma } from "@/db/prisma";
 import bcrypt from "bcrypt";
+import { assertNoPendingRequest, rejectPendingRequestOnDisable } from "@/services/registration/requestSync.service";
 
 const BCRYPT_ROUNDS = 12;
 
@@ -41,6 +42,7 @@ export const createTenantUser = async (
         fullName: data.fullName ?? data.email,
         password: passwordHash,
         role: data.role,
+        status: "APPROVED",
         tenantId,
         shopId: data.shopId,
       },
@@ -57,13 +59,22 @@ export const createTenantUser = async (
 export const updateTenantUser = async (
   id: string,
   tenantId: string,
-  data: { email?: string; role?: "ADMIN" | "MANAGER" | "TECHNICIAN" | "CUSTOMER"; isActive?: boolean; shopId?: string | null }
+  data: { email?: string; role?: "ADMIN" | "MANAGER" | "TECHNICIAN" | "CUSTOMER"; isActive?: boolean; shopId?: string | null },
+  actorId: string | null = null,
 ) => {
   try {
-    return await prisma.user.update({
-      where: { id, tenantId },
-      data,
-      select: { id: true, email: true, role: true, isActive: true, shopId: true, updatedAt: true },
+    return await prisma.$transaction(async (tx) => {
+      // A pending registration request is decided in registration review, not here (PR #3).
+      if (data.isActive === true) await assertNoPendingRequest(tx, id);
+      if (data.isActive === false) await rejectPendingRequestOnDisable(tx, id, actorId);
+      return tx.user.update({
+        where: { id, tenantId },
+        data: {
+          ...data,
+          ...(data.isActive !== undefined ? { status: data.isActive ? "APPROVED" : "DISABLED" } : {}),
+        },
+        select: { id: true, email: true, role: true, isActive: true, shopId: true, updatedAt: true },
+      });
     });
   } catch (error: any) {
     if (error.code === "P2025") {

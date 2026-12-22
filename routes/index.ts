@@ -37,7 +37,7 @@ router.get("/health", (_req, res) => {
 
 // Public routes
 router.use("/v1/auth", authRouter);
-router.use("/v1/register", registerRouter);
+router.use("/v1/register", registerRouter); // BE-05 public routes + BE-07 registration-token routes
 router.get("/v1/users/verify-email", verifyEmail);
 router.use("/v1/onboarding", onboardingRouter);
 router.use("/v1/admin", adminRouter);

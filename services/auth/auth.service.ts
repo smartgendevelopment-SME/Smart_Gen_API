@@ -5,6 +5,7 @@ import { signAccessToken, signRefreshToken, verifyRefreshToken } from "@/utils/j
 import bcrypt from "bcrypt";
 
 import { sendPasswordResetEmail } from "@/services/email/email.service";
+import { getUserBranches } from "@/services/auth/branches.service";
 import { v4 as uuidv4 } from "uuid";
 
 const BCRYPT_ROUNDS = 12;
@@ -44,20 +45,33 @@ async function verifyPassword(password: string, hash: string): Promise<boolean> 
   return bcrypt.compare(password, hash);
 }
 
-async function createTokensForUser(user: TokenUser) {
-  const accessToken = signAccessToken({
-    sub: user.id,
-    email: user.email,
-    role: user.role as any,
-    tenantId: user.tenantId,
-    shopId: user.shopId,
-  });
+export const SIGN_IN_ACCESS_TTL_SECONDS = 60 * 60; // 1 h
+
+type SessionOptions = {
+  /** Hard end of the session. When set, the refresh token expires exactly then and rotation never extends it. */
+  absoluteExpiresAt?: Date;
+  accessExpiresInSeconds?: number;
+  extraAccessClaims?: { app_role?: string; branch_ids?: string[] };
+};
+
+export async function createTokensForUser(user: TokenUser, opts: SessionOptions = {}) {
+  const accessToken = signAccessToken(
+    {
+      sub: user.id,
+      email: user.email,
+      role: user.role as any,
+      tenantId: user.tenantId,
+      shopId: user.shopId,
+      ...opts.extraAccessClaims,
+    } as any,
+    opts.accessExpiresInSeconds,
+  );
+
+  const expiresAt = opts.absoluteExpiresAt ?? new Date(Date.now() + parseExpiry(env.REFRESH_TOKEN_EXPIRY));
+  const refreshTtlSeconds = Math.max(1, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
 
   const jti = randomToken(16);
-  const refreshToken = signRefreshToken({
-    sub: user.id,
-    jti,
-  });
+  const refreshToken = signRefreshToken({ sub: user.id, jti }, opts.absoluteExpiresAt ? refreshTtlSeconds : undefined);
 
   const tokenHash = sha256Base64Url(refreshToken);
 
@@ -68,16 +82,21 @@ async function createTokensForUser(user: TokenUser) {
       tokenHash,
       tenantId: user.tenantId,
       shopId: user.shopId,
-      expiresAt: new Date(Date.now() + parseExpiry(env.REFRESH_TOKEN_EXPIRY)),
+      expiresAt,
+      absoluteExpiresAt: opts.absoluteExpiresAt ?? null,
     },
   });
 
-  return { accessToken, refreshToken };
+  return { accessToken, refreshToken, refreshExpiresAt: expiresAt };
 }
 
-export async function loginUser(email: string, password: string) {
-  const user = await prisma.user.findUnique({
-    where: { email: email.toLowerCase() },
+/**
+ * Response body of the legacy POST /auth/login for a user who has already signed in through
+ * the BE-02 sign-in service (same lockout, account checks and audit). Only builds the old shape.
+ */
+export async function getLegacyLoginUser(userId: string) {
+  const user = await prisma.user.findUniqueOrThrow({
+    where: { id: userId },
     include: {
       shop: {
         select: {
@@ -96,60 +115,23 @@ export async function loginUser(email: string, password: string) {
     },
   });
 
-  if (!user) {
-    console.log(`[AuthService] LOGIN FAILED: User not found for email: ${email}`);
-    throw { status: 401, message: "Invalid credentials" };
-  }
-
-  const ok = await verifyPassword(password, user.password);
-  if (!ok) {
-    console.log(`[AuthService] LOGIN FAILED: Password mismatch for user: ${email}`);
-    throw { status: 401, message: "Invalid credentials" };
-  }
-
-  if (!user.isEmailVerified || user.status === "UNVERIFIED") {
-    throw {
-      status: 403,
-      code: "EMAIL_NOT_VERIFIED",
-      message: "Please verify your email address before signing in",
-    };
-  }
-
-  if (!user.isActive || !user.tenantId) {
-    console.log(`[AuthService] LOGIN FAILED: User is inactive: ${email}`);
-    throw { status: 401, message: "Invalid credentials" };
-  }
-
-  console.log(`[AuthService] LOGIN SUCCESS: ${email} (Role: ${user.role})`);
-
-  const tokens = await createTokensForUser({
+  return {
     id: user.id,
-    email: user.email ?? email,
+    email: user.email,
+    fullName: user.fullName || user.name,
     role: user.role,
     tenantId: user.tenantId,
     shopId: user.shopId,
-  });
-
-  return {
-    user: {
-      id: user.id,
-      email: user.email,
-      fullName: user.fullName || user.name,
-      role: user.role,
-      tenantId: user.tenantId,
-      shopId: user.shopId,
-      shopCode: (user as any).shop?.shopCode ?? null,
-      shopName: (user as any).shop?.name ?? null,
-      shopEmail: (user as any).shop?.email ?? null,
-      shopPhone: (user as any).shop?.phone ?? null,
-      shopAddress: (user as any).shop?.address ?? null,
-      shopCity: (user as any).shop?.city ?? null,
-      shopCountry: (user as any).shop?.country ?? null,
-      shopPostalCode: (user as any).shop?.postalCode ?? null,
-      shopTaxNumber: (user as any).shop?.taxNumber ?? null,
-      shopWebsite: (user as any).shop?.website ?? null,
-    },
-    tokens,
+    shopCode: user.shop?.shopCode ?? null,
+    shopName: user.shop?.name ?? null,
+    shopEmail: user.shop?.email ?? null,
+    shopPhone: user.shop?.phone ?? null,
+    shopAddress: user.shop?.address ?? null,
+    shopCity: user.shop?.city ?? null,
+    shopCountry: user.shop?.country ?? null,
+    shopPostalCode: user.shop?.postalCode ?? null,
+    shopTaxNumber: user.shop?.taxNumber ?? null,
+    shopWebsite: user.shop?.website ?? null,
   };
 }
 
@@ -191,17 +173,30 @@ export async function refreshSession(refreshToken: string) {
   }
 
   const user = stored.user;
-  if (!user.isEmailVerified || user.status === "UNVERIFIED" || !user.isActive || !user.tenantId) {
-    throw { status: 403, code: "EMAIL_NOT_VERIFIED", message: "Account is not verified or active" };
+  // Blocked/disabled/unassigned users must not keep a session alive through refresh.
+  if (!user.isActive || user.status !== "APPROVED" || !user.tenantId) {
+    throw { status: 401, message: "Refresh token is no longer valid" };
   }
-
-  const tokens = await createTokensForUser({
-    id: user.id,
-    email: user.email ?? "",
-    role: user.role,
-    tenantId: user.tenantId,
-    shopId: user.shopId,
-  });
+  const tenantId = user.tenantId;
+  const tokens = await createTokensForUser(
+    {
+      id: user.id,
+      email: user.email ?? "",
+      role: user.role,
+      tenantId,
+      shopId: user.shopId,
+    },
+    stored.absoluteExpiresAt
+      ? {
+          absoluteExpiresAt: stored.absoluteExpiresAt,
+          accessExpiresInSeconds: SIGN_IN_ACCESS_TTL_SECONDS,
+          extraAccessClaims: {
+            app_role: user.role,
+            branch_ids: (await getUserBranches({ role: user.role, tenantId, shopId: user.shopId })).map((b) => b.id),
+          },
+        }
+      : {},
+  );
 
   await prisma.refreshToken.update({
     where: { id: stored.id },
@@ -311,6 +306,7 @@ export async function createInitialAdminUser(email: string, password: string, te
       fullName: fallbackFullName,
       password: passwordHash,
       role: "ADMIN",
+      status: "APPROVED",
       tenantId: tenant.id,
     },
     select: { id: true, email: true, role: true, tenantId: true, shopId: true, createdAt: true },

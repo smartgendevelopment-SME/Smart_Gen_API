@@ -1,5 +1,6 @@
 import { Request } from "express";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
+import { AuthError } from "@/utils/authErrors";
 
 export const apiRateLimiter = rateLimit({
   windowMs: 1 * 60 * 1000, 
@@ -12,18 +13,27 @@ export const apiRateLimiter = rateLimit({
   },
 });
 
-export const loginRateLimiter = rateLimit({
-  windowMs: 1 * 60 * 1000,
-  max: 10000, // Effectively disabled
+/**
+ * PR #2 review: per-IP limit on sign-in. The (email, IP) lockout stops guessing one account; this
+ * stops one IP trying many emails. Only wrong credentials (401) count: successful sign-ins, typos
+ * caught by validation and "account pending/disabled" answers are given back, so staff sharing one
+ * office IP are not blocked by each other's normal use.
+ * In-memory: per API process, reset on restart.
+ */
+export const SIGN_IN_IP_WINDOW_MS = 15 * 60 * 1000;
+export const signInIpRateLimiter = rateLimit({
+  windowMs: SIGN_IN_IP_WINDOW_MS,
+  limit: () => Number(process.env.SIGN_IN_IP_LIMIT ?? 20),
+  skipSuccessfulRequests: true,
+  requestWasSuccessful: (_req, res) => res.statusCode !== 401,
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: (req: Request) => {
-    const email = (req.body as Record<string, unknown>)?.email ?? "unknown";
-    const ip = ipKeyGenerator(req.ip!);
-    return `${ip}-${email}`;
-  },
-  message: {
-    success: false,
-    message: "Too many login attempts. Please try again after 15 minutes.",
+  keyGenerator: (req: Request) => `sign-in:${ipKeyGenerator(req.ip ?? "unknown")}`,
+  handler: (req, res) => {
+    const resetTime = (req as any).rateLimit?.resetTime as Date | undefined;
+    const seconds = Math.max(1, Math.ceil(((resetTime?.getTime() ?? Date.now() + SIGN_IN_IP_WINDOW_MS) - Date.now()) / 1000));
+    const err = new AuthError("TOO_MANY_REQUESTS", { retry_after_seconds: seconds });
+    res.set("Retry-After", String(seconds));
+    res.status(err.status).json(err.toJSON());
   },
 });

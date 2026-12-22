@@ -72,8 +72,8 @@ export async function registerAccount(
 
   const existingKey = await prisma.idempotencyKey.findUnique({
     where: {
-      scope_endpoint_key: {
-        scope: "public",
+      userId_endpoint_key: {
+        userId: "public",
         endpoint: REGISTER_ACCOUNT_ENDPOINT,
         key: idempotencyKey,
       },
@@ -161,7 +161,7 @@ export async function registerAccount(
 
       await tx.idempotencyKey.create({
         data: {
-          scope: "public",
+          userId: "public",
           endpoint: REGISTER_ACCOUNT_ENDPOINT,
           key: idempotencyKey,
           requestHash,
@@ -191,8 +191,8 @@ export async function registerAccount(
       if (target.includes("key")) {
         const replayed = await prisma.idempotencyKey.findUnique({
           where: {
-            scope_endpoint_key: {
-              scope: "public",
+            userId_endpoint_key: {
+              userId: "public",
               endpoint: REGISTER_ACCOUNT_ENDPOINT,
               key: idempotencyKey,
             },

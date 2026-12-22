@@ -1,5 +1,6 @@
 import { env } from "@/config/env";
 import { prisma } from "@/db/prisma";
+import { getDbContext, runAsSystem } from "@/db/rlsContext";
 import type {
   RegisterStaffRequestDto,
   RegisterStaffResponseDto,
@@ -13,8 +14,10 @@ import { ApiError } from "@/utils/common.util";
 import { signAccessToken, type JwtRole } from "@/utils/jwt.util";
 import type { UserRole } from "@prisma/client";
 import bcrypt from "bcrypt";
+import { applyNewPassword, assertPasswordPolicy, hashNewPassword, PASSWORD_BCRYPT_ROUNDS } from "@/services/auth/passwordChange.service";
 import crypto from "crypto";
 import type { CreateStaffInput, UpdateStaffInput } from "@/validators/staff/staff.validator";
+import { assertNoPendingRequest, rejectPendingRequestOnDisable } from "@/services/registration/requestSync.service";
 
 const BCRYPT_ROUNDS = 12;
 const STAFF_SIGNATURE_TTL_MS = 5 * 60 * 1000;
@@ -194,21 +197,22 @@ export const createStaffMember = async (
   shopId: string,
   data: CreateStaffInput,
 ): Promise<{ staffDisplayId: string }> => {
+  const passwordHash = await hashNewPassword(data.password);
   const staffDisplayId = await nextStaffDisplayId(tenantId);
-  const passwordHash = await bcrypt.hash(data.password, BCRYPT_ROUNDS);
 
   try {
     await prisma.user.create({
       data: {
         tenantId,
         shopId,
-        email: data.email,
+        email: data.email.trim().toLowerCase(),
         password: passwordHash,
         role: data.role,
         name: data.name,
         fullName: data.name,
         phone: data.phone?.trim() ? data.phone.trim() : null,
         staffDisplayId,
+        status: "APPROVED",
       } as any,
     });
   } catch (error: any) {
@@ -241,28 +245,49 @@ export const updateStaffMember = async (
     throw { status: 400, code: "SELF_ACTION" };
   }
 
+  // An admin setting a password: same policy and history rules, and the staff member is signed out everywhere.
+  if (data.password !== undefined) assertPasswordPolicy(data.password);
   const passwordHash =
-    data.password !== undefined ? await bcrypt.hash(data.password, BCRYPT_ROUNDS) : undefined;
+    data.password !== undefined ? await bcrypt.hash(data.password, PASSWORD_BCRYPT_ROUNDS) : undefined;
 
   const updateData: Record<string, unknown> = {};
   if (data.name !== undefined) {
     updateData.name = data.name;
     updateData.fullName = data.name;
   }
-  if (data.email !== undefined) updateData.email = data.email;
+  if (data.email !== undefined) updateData.email = data.email.trim().toLowerCase();
   if (data.phone !== undefined) updateData.phone = data.phone === null ? null : data.phone.trim() || null;
   if (data.role !== undefined) updateData.role = data.role;
   if (data.isActive !== undefined) {
     updateData.isActive = data.isActive;
     updateData.status = data.isActive ? "APPROVED" : "DISABLED";
   }
-  if (passwordHash !== undefined) updateData.password = passwordHash;
+
+  // BE-09: setting a password also writes system-only tables (password_history, RefreshToken,
+  // login_attempts), so that transaction runs as system. RLS still decides first: the caller's own
+  // context must be allowed to update the staff member's row, or it is 404 as before.
+  if (passwordHash !== undefined && getDbContext()?.kind === "user") {
+    const visible = await prisma.$transaction((tx) =>
+      tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "User" WHERE id = ${targetId} FOR UPDATE`,
+    );
+    if (visible.length === 0) throw { status: 404, code: "NOT_FOUND" };
+  }
+  const inContext = <T>(fn: () => Promise<T>) => (passwordHash !== undefined ? runAsSystem(fn) : fn());
 
   try {
-    await prisma.user.update({
-      where: { id: targetId },
-      data: updateData as any,
-    });
+    await inContext(() => prisma.$transaction(async (tx) => {
+      // A pending registration request is decided in registration review, not here (PR #3).
+      if (data.isActive === true) await assertNoPendingRequest(tx, targetId);
+      if (data.isActive === false) await rejectPendingRequestOnDisable(tx, targetId, actorUserId);
+      await tx.user.update({
+        where: { id: targetId },
+        data: updateData as any,
+      });
+      if (passwordHash !== undefined) {
+        const account = await tx.user.findUniqueOrThrow({ where: { id: targetId }, select: { id: true, email: true, password: true } });
+        await applyNewPassword(tx, account, data.password!, passwordHash);
+      }
+    }));
   } catch (error: any) {
     if (error.code === "P2002") {
       const target = Array.isArray(error.meta?.target)
@@ -294,9 +319,12 @@ export const deactivateStaffMember = async (
   }
 
   try {
-    await prisma.user.update({
-      where: { id: targetId },
-      data: { isActive: false, status: "DISABLED" },
+    await prisma.$transaction(async (tx) => {
+      await rejectPendingRequestOnDisable(tx, targetId, actorUserId);
+      await tx.user.update({
+        where: { id: targetId },
+        data: { isActive: false, status: "DISABLED" },
+      });
     });
   } catch (error: any) {
     if (error.code === "P2025") {
@@ -338,6 +366,7 @@ export const registerStaffService = async (
   payload: RegisterStaffRequestDto,
   context: StaffAuthContextDto,
 ): Promise<RegisterStaffResponseDto> => {
+  assertPasswordPolicy(payload.password);
   if (!isValidRequestSource(context, payload)) {
     throw new ApiError(401, "Invalid request signature");
   }
@@ -397,6 +426,7 @@ export const registerStaffService = async (
         tenantId: shop.tenantId,
         shopId: shop.id,
         isActive: true,
+        status: "APPROVED",
       } as any,
       select: {
         id: true,

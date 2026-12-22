@@ -112,12 +112,16 @@ model Tenant {
   setupDismissedAt DateTime?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  branchRoles UserBranchRole[]
 
   shops            Shop[]
   users            User[]
   departments      Department[]
   businessSettings BusinessSettings?
   setupSteps       CompanySetupStep[]
+
+  staffRegistrationRequests StaffRegistrationRequest[]
+  invitations               Invitation[]
 }
 
 model Shop {
@@ -163,9 +167,13 @@ model Shop {
   purchaseOrders PurchaseOrder[]
   settings       ShopSettings?
   appointments   Appointment[]
+  branchRoles    UserBranchRole[]
   tasks          Task[]
   staffRoles     StaffRole[]
   userDepartments UserDepartment[]
+
+  staffRegistrationRequests StaffRegistrationRequest[]
+  invitations               Invitation[]
 
   @@unique([tenantId, code])
   @@unique([tenantId, invoiceCode])
@@ -187,7 +195,7 @@ model User {
   isActive        Boolean  @default(true)
   isEmailVerified Boolean  @default(false)
   /// Account lifecycle used by sign-in. Kept in sync with isActive.
-  status          UserStatus @default(APPROVED)
+  status          UserStatus @default(PENDING)
   /// Company owner: can manage every branch of the tenant. Other ADMINs are scoped by user_branch_roles.
   isSuperAdmin    Boolean    @default(false)
   /// Access tokens issued before this time are rejected (set on password reset: "sign out everywhere").
@@ -207,12 +215,21 @@ model User {
   passwordResetTokens     PasswordResetToken[]
   emailLogs               EmailLog[]
   passwordHistory         PasswordHistory[]
+  branchRoles             UserBranchRole[] @relation("BranchRoleUser")
+  branchRolesGranted      UserBranchRole[] @relation("BranchRoleGrantedBy")
   repairPartsUsed         RepairPartsUsed[]
   appointments            Appointment[] @relation("TechnicianAppointments")
   repairNotes             RepairNote[]
   customerNotes           CustomerNote[]
   poAudits                PurchaseOrderAudit[]
   departments             UserDepartment[]
+
+  // BE-07 registration requests and invitations (foreign keys, PR #3 review)
+  staffRegistrationRequest StaffRegistrationRequest?  @relation("StaffRequestUser")
+  staffRequestsToApprove   StaffRegistrationRequest[] @relation("StaffRequestApprover")
+  staffRequestsReviewed    StaffRegistrationRequest[] @relation("StaffRequestReviewer")
+  invitationsUsed          Invitation[]               @relation("InvitationUsedBy")
+  invitationsCreated       Invitation[]               @relation("InvitationCreatedBy")
 
   @@index([tenantId])
   @@index([shopId])
@@ -793,8 +810,18 @@ model StaffRegistrationRequest {
   createdAt         DateTime                @default(now()) @map("created_at")
   updatedAt         DateTime                @default(now()) @updatedAt @map("updated_at")
 
+  user       User        @relation("StaffRequestUser", fields: [userId], references: [id], onDelete: Cascade)
+  tenant     Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  shop       Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  approver   User?       @relation("StaffRequestApprover", fields: [approverId], references: [id], onDelete: SetNull)
+  reviewedBy User?       @relation("StaffRequestReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  invitation Invitation? @relation(fields: [invitationId], references: [id], onDelete: SetNull)
+
   @@index([shopId, status])
   @@index([tenantId])
+  @@index([approverId])
+  @@index([reviewedById])
+  @@index([invitationId])
   @@map("staff_registration_requests")
 }
 
@@ -821,8 +848,17 @@ model Invitation {
 
   department Department? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
 
+  tenant               Tenant                     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  shop                 Shop                       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  usedBy               User?                      @relation("InvitationUsedBy", fields: [usedByUserId], references: [id], onDelete: SetNull)
+  createdBy            User?                      @relation("InvitationCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  registrationRequests StaffRegistrationRequest[]
+
   @@index([tenantId])
   @@index([tenantId, shopId, email])
+  @@index([shopId])
+  @@index([usedByUserId])
+  @@index([createdById])
   @@map("invitations")
 }
 
@@ -851,9 +887,15 @@ model UserBranchRole {
   grantedById String?  @map("granted_by_id")
   grantedAt   DateTime @default(now()) @map("granted_at")
 
+  user      User   @relation("BranchRoleUser", fields: [userId], references: [id], onDelete: Cascade)
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  shop      Shop   @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  grantedBy User?  @relation("BranchRoleGrantedBy", fields: [grantedById], references: [id], onDelete: SetNull)
+
   @@unique([userId, shopId])
   @@index([shopId, role])
   @@index([tenantId])
+  @@index([grantedById])
   @@map("user_branch_roles")
 }
 

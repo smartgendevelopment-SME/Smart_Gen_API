@@ -7,8 +7,10 @@ import { verifyPaymentIntent } from "@/services/stripe/stripe.service";
 import { generateUniqueShopCode } from "@/services/shop/shop.service";
 import { seedDefaultDepartments } from "@/services/admin/department.service";
 import bcrypt from "bcrypt";
+import { assertPasswordPolicy } from "@/services/auth/passwordChange.service";
 
 export const createRegistrationRequest = async (data: RegisterShopRequest) => {
+  assertPasswordPolicy(data.owner.password);
   logger.info(`[RegistrationService] Creating request for shop: ${data.shop_name}`);
 
   // Check if email already exists in users or pending requests
@@ -153,6 +155,7 @@ export const finalizeRegistration = async (requestId: string, paymentIntentId: s
           password: hashedPassword,
           role: "ADMIN",
           isSuperAdmin: true, // shop owner
+          status: "APPROVED",
           isEmailVerified: true,
           isActive: true
         }
@@ -235,7 +238,8 @@ export const createStaffMember = async (data: any) => {
     throw { status: 400, message: "Email is already registered" };
   }
 
-  // 3. Hash password
+  // 3. Hash password (server policy first)
+  assertPasswordPolicy(data.password);
   const hashedPassword = await bcrypt.hash(data.password, 10);
 
   // 4. Create user linked to shop's tenant and shopId

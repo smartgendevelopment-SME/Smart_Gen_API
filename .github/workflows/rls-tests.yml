@@ -1,4 +1,4 @@
-name: RLS permission and admin setup tests (BE-09, BE-13)
+name: RLS permission, auth and admin setup tests
 
 on:
   pull_request:
@@ -36,14 +36,12 @@ jobs:
       - run: npm ci
       - name: Typecheck
         run: npx tsc --noEmit -p . 2>&1 | grep -v "scripts/seed-dashboard.ts" | tee /tmp/tsc.log; test ! -s /tmp/tsc.log
-      # The migration history does not replay on an empty database (duplicate init migrations),
-      # so the schema comes from schema.prisma and RLS from the generated policies file.
-      - name: Create schema
-        run: npx prisma db push
-      - name: Apply RLS policies
-        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f rls/policies.sql
-      # After the policies: its functions call the RLS helpers (auth_user_id, auth_tenant_id).
-      - name: Apply constraints Prisma cannot express
-        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f prisma/sql/extra-constraints.sql
-      - name: Permission matrix, policy coverage, API and admin setup tests
+      # PR #7 review: the database is built from the real migration history, as in production.
+      - name: Apply migrations
+        run: npx prisma migrate deploy
+      - name: Migrations match schema.prisma
+        run: npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
+      - name: Migrations apply exactly rls/policies.sql
+        run: npm run rls:check-db
+      - name: Permission matrix, policy coverage, API, reset, approval and admin setup tests
         run: npm test

@@ -1,6 +1,8 @@
 import { prisma } from "@/db/prisma";
 import { runAsSystem } from "@/db/rlsContext";
 import { transporter } from "@/config/email.config";
+import { logger } from "@/config/logger.config";
+import { env } from "@/config/env";
 
 /** BE-09: EmailLog is service-role only (no RLS access for app users), so log writes run as system. */
 const emailLog = {
@@ -11,6 +13,19 @@ const MAX_RETRIES = 3;
 const RETRY_DELAY_MS = 2000;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Writes the email_logs row. Never throws (PR #6 review): the SENT row is written right after a
+ * successful send, inside the retry loop's try, so a failing insert must not count as a failed send
+ * and trigger the same email again. A lost log row is only reported.
+ */
+async function logEmail(args: Parameters<typeof prisma.emailLog.create>[0]): Promise<void> {
+  try {
+    await emailLog.create(args);
+  } catch (error: any) {
+    logger.warn({ err: error?.message, type: (args.data as any)?.type }, "[Email] could not write email log");
+  }
+}
 
 export const sendVerificationEmail = async (
   userId: string,
@@ -45,7 +60,7 @@ export const sendVerificationEmail = async (
           </div>
         `,
       });
-      await emailLog.create({ data: { userId, email, type: "verification", status: "SENT", attempts } });
+      await logEmail({ data: { userId, email, type: "verification", status: "SENT", attempts } });
       return;
     } catch (error: any) {
       lastError = error;
@@ -93,7 +108,7 @@ export const sendPasswordResetEmail = async (
           </div>
         `,
       });
-      await emailLog.create({ data: { userId, email, type: "RESET_PASSWORD", status: "SENT", attempts } });
+      await logEmail({ data: { userId, email, type: "RESET_PASSWORD", status: "SENT", attempts } });
       return;
     } catch (error: any) {
       lastError = error;
@@ -101,7 +116,7 @@ export const sendPasswordResetEmail = async (
     }
   }
 
-  await emailLog.create({
+  await logEmail({
     data: { userId, email, type: "RESET_PASSWORD", status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
   });
   throw lastError;
@@ -109,7 +124,7 @@ export const sendPasswordResetEmail = async (
 
 export const sendAdminApprovalEmail = async (request: any) => {
   const adminEmail = process.env.ADMIN_EMAIL || "admin@futuracareers.tech";
-  const frontendUrl = process.env.FRONTEND_URL || "http://localhost:3000";
+  const frontendUrl = env.FRONTEND_URL;
   const approveUrl = `${frontendUrl}/admin/approve-registration?token=${request.approvalToken}`;
   const fullData = request.fullData;
 
@@ -169,7 +184,7 @@ export const sendPaymentConfirmationEmail = async (
         `,
       });
 
-      await emailLog.create({
+      await logEmail({
         data: { userId, email, type: "payment_confirmation", status: "SENT", attempts },
       });
 
@@ -181,7 +196,7 @@ export const sendPaymentConfirmationEmail = async (
     }
   }
 
-  await emailLog.create({
+  await logEmail({
     data: {
       userId,
       email,
@@ -196,7 +211,7 @@ export const sendPaymentConfirmationEmail = async (
 };
 
 export const sendUserPaymentLinkEmail = async (request: any) => {
-  const paymentUrl = `${process.env.FRONTEND_URL || "http://localhost:3000"}/registration/payment?requestId=${request.id}`;
+  const paymentUrl = `${env.FRONTEND_URL}/registration/payment?requestId=${request.id}`;
 
   console.log("\n-------------------------------------------");
   console.log("🛠️  [DEV] USER PAYMENT LINK GENERATED");
@@ -227,7 +242,7 @@ export const sendAdminNewRequestEmail = async (
 ) => {
   const escapeHtml = (v: string) =>
     v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-  const reviewUrl = `${process.env.FRONTEND_URL ?? ""}/staff/requests`;
+  const reviewUrl = `${env.FRONTEND_URL}/staff/requests`;
 
   let attempts = 0;
   let lastError: any = null;
@@ -249,14 +264,14 @@ export const sendAdminNewRequestEmail = async (
           </div>
         `,
       });
-      await emailLog.create({ data: { userId: admin.id, email: admin.email, type: "ADMIN_NEW_REQUEST", status: "SENT", attempts } });
+      await logEmail({ data: { userId: admin.id, email: admin.email, type: "ADMIN_NEW_REQUEST", status: "SENT", attempts } });
       return;
     } catch (error: any) {
       lastError = error;
       if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
     }
   }
-  await emailLog.create({
+  await logEmail({
     data: { userId: admin.id, email: admin.email, type: "ADMIN_NEW_REQUEST", status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
   });
   throw lastError;
@@ -276,7 +291,7 @@ export const sendRegistrationResultEmail = async (
   const bodyHtml = result.approved
     ? `<p>Your request was approved. You can now sign in to <strong>${escapeHtml(result.branchName)}</strong>
        as <strong>${escapeHtml(result.role)}</strong>.</p>
-       <p><a href="${process.env.FRONTEND_URL ?? ""}/sign-in">Sign in</a></p>`
+       <p><a href="${env.FRONTEND_URL}/sign-in">Sign in</a></p>`
     : `<p>Your request to join <strong>${escapeHtml(result.branchName)}</strong> was not approved.</p>
        <p>Reason: “${escapeHtml(result.reason)}”</p>
        <p>You can sign in to update and resubmit your request.</p>`;
@@ -293,14 +308,14 @@ export const sendRegistrationResultEmail = async (
         html: `<div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
                  <p>Hi ${escapeHtml(user.name)},</p>${bodyHtml}</div>`,
       });
-      await emailLog.create({ data: { userId: user.id, email: user.email, type, status: "SENT", attempts } });
+      await logEmail({ data: { userId: user.id, email: user.email, type, status: "SENT", attempts } });
       return;
     } catch (error: any) {
       lastError = error;
       if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
     }
   }
-  await emailLog.create({
+  await logEmail({
     data: { userId: user.id, email: user.email, type, status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
   });
   throw lastError;
@@ -329,14 +344,14 @@ export const sendPasswordChangedEmail = async (userId: string, email: string, na
           </div>
         `,
       });
-      await emailLog.create({ data: { userId, email, type: "PASSWORD_CHANGED", status: "SENT", attempts } });
+      await logEmail({ data: { userId, email, type: "PASSWORD_CHANGED", status: "SENT", attempts } });
       return;
     } catch (error: any) {
       lastError = error;
       if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
     }
   }
-  await emailLog.create({
+  await logEmail({
     data: { userId, email, type: "PASSWORD_CHANGED", status: "FAILED", attempts, error: String(lastError?.message ?? lastError).slice(0, 500) },
   });
   throw lastError;

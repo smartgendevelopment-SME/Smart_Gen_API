@@ -43,7 +43,7 @@ export const updateUser = async (req: AuthRequest, res: Response) => {
   try {
     const id = req.params.id as string;
     const { email, role, isActive, shopId } = req.body;
-    const user = await updateTenantUser(id, req.user!.tenantId, { email, role, isActive, shopId });
+    const user = await updateTenantUser(id, req.user!.tenantId, { email, role, isActive, shopId }, req.user!.id);
     res.status(200).json({ success: true, data: user });
   } catch (error: any) {
     res.status(error.status ?? 500).json({ success: false, message: error.message ?? "Failed to update user" });

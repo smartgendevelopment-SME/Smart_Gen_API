@@ -46,6 +46,34 @@ export async function submitRegistrationRequest(
   const replay = await replayIdempotent(userId, idempotencyKey, requestHash);
   if (replay) return replay;
 
+  try {
+    return await submitNewRequest(userId, idempotencyKey, input, ctx, requestHash);
+  } catch (err) {
+    // PR #3 review: the same request sent twice at once. The second one can fail on the unique
+    // user_id / idempotency key (P2002), on the user already being PENDING (REQUEST_EXISTS), or on
+    // the invitation already being used (INVITE_INVALID). If the first one committed with this key,
+    // return its result instead of the error.
+    const maybeDuplicate =
+      (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") ||
+      (err instanceof RegistrationError && (err.code === "REQUEST_EXISTS" || err.code === "INVITE_INVALID"));
+    if (maybeDuplicate) {
+      const again = await replayIdempotent(userId, idempotencyKey, requestHash);
+      if (again) return again;
+    }
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      throw new RegistrationError("REQUEST_EXISTS");
+    }
+    throw err;
+  }
+}
+
+async function submitNewRequest(
+  userId: string,
+  idempotencyKey: string,
+  input: RegistrationRequestInput,
+  ctx: { ip?: string; userAgent?: string },
+  requestHash: string,
+): Promise<SubmitResult> {
   // 2. Who is asking. The id comes from the registration token; the body may not override it.
   if (input.user_id && input.user_id !== userId) throw new RegistrationError("FORBIDDEN");
 
@@ -129,46 +157,35 @@ export async function submitRegistrationRequest(
     rejectReason: null,
   };
 
-  let body: SubmitResult["body"];
-  try {
-    body = await prisma.$transaction(async (tx) => {
-      if (invitationId) {
-        // Conditional update: if another request used the invitation first, this matches 0 rows.
-        const used = await tx.invitation.updateMany({
-          where: { id: invitationId, usedAt: null },
-          data: { usedAt: submittedAt, usedByUserId: user.id },
-        });
-        if (used.count !== 1) throw new RegistrationError("INVITE_INVALID");
-      }
-
-      const existing = await tx.staffRegistrationRequest.findUnique({ where: { userId: user.id } });
-      if (existing && existing.status !== "REJECTED") throw new RegistrationError("REQUEST_EXISTS");
-
-      const request = existing
-        ? await tx.staffRegistrationRequest.update({ where: { id: existing.id }, data: details })
-        : await tx.staffRegistrationRequest.create({ data: { userId: user.id, ...details } });
-
-      const moved = await tx.user.updateMany({
-        where: { id: user.id, status: { in: ["REGISTERED", "REJECTED"] } },
-        data: { status: "PENDING", isActive: false },
+  const body: SubmitResult["body"] = await prisma.$transaction(async (tx) => {
+    if (invitationId) {
+      // Conditional update: if another request used the invitation first, this matches 0 rows.
+      const used = await tx.invitation.updateMany({
+        where: { id: invitationId, usedAt: null },
+        data: { usedAt: submittedAt, usedByUserId: user.id },
       });
-      if (moved.count !== 1) throw new RegistrationError("REQUEST_EXISTS");
-
-      const result = { request_id: request.id, status: "pending" as const, submitted_at: submittedAt.toISOString() };
-      await tx.idempotencyKey.create({
-        data: { userId: user.id, endpoint: ENDPOINT, key: idempotencyKey, requestHash, statusCode: 201, responseBody: result },
-      });
-      return result;
-    });
-  } catch (err) {
-    // A parallel duplicate committed first (unique user_id or idempotency key).
-    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-      const again = await replayIdempotent(userId, idempotencyKey, requestHash);
-      if (again) return again;
-      throw new RegistrationError("REQUEST_EXISTS");
+      if (used.count !== 1) throw new RegistrationError("INVITE_INVALID");
     }
-    throw err;
-  }
+
+    const existing = await tx.staffRegistrationRequest.findUnique({ where: { userId: user.id } });
+    if (existing && existing.status !== "REJECTED") throw new RegistrationError("REQUEST_EXISTS");
+
+    const request = existing
+      ? await tx.staffRegistrationRequest.update({ where: { id: existing.id }, data: details })
+      : await tx.staffRegistrationRequest.create({ data: { userId: user.id, ...details } });
+
+    const moved = await tx.user.updateMany({
+      where: { id: user.id, status: { in: ["REGISTERED", "REJECTED"] } },
+      data: { status: "PENDING", isActive: false },
+    });
+    if (moved.count !== 1) throw new RegistrationError("REQUEST_EXISTS");
+
+    const result = { request_id: request.id, status: "pending" as const, submitted_at: submittedAt.toISOString() };
+    await tx.idempotencyKey.create({
+      data: { userId: user.id, endpoint: ENDPOINT, key: idempotencyKey, requestHash, statusCode: 201, responseBody: result },
+    });
+    return result;
+  });
 
   // 7. After commit: audit + notify. Neither may change the response.
   await logAuthEvent({

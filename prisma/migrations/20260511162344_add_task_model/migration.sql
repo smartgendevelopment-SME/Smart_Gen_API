@@ -30,7 +30,13 @@ CREATE TYPE "PaymentStatus" AS ENUM ('PENDING', 'COMPLETED', 'FAILED');
 CREATE TYPE "DeviceStatus" AS ENUM ('ACTIVE', 'AVAILABLE', 'ON_SALE', 'SOLD', 'IN_SERVICE', 'COLLECTED');
 
 -- CreateEnum
-CREATE TYPE "Priority" AS ENUM ('URGENT', 'HIGH', 'MEDIUM', 'LOW');
+-- "Priority" and the two Repair columns below were already added by
+-- 20260511120000_repair_priority_and_estimated_completion; guarded so the history replays on an
+-- empty database (PR #7 review).
+DO $$ BEGIN
+  CREATE TYPE "Priority" AS ENUM ('URGENT', 'HIGH', 'MEDIUM', 'LOW');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 -- AlterEnum
 ALTER TYPE "RepairStatus" ADD VALUE 'PAID';
@@ -69,8 +75,8 @@ ALTER COLUMN "channel" SET DEFAULT 'IN_APP',
 ALTER COLUMN "to" DROP NOT NULL;
 
 -- AlterTable
-ALTER TABLE "Repair" ADD COLUMN     "estimatedCompletionDate" TIMESTAMP(3),
-ADD COLUMN     "priority" "Priority" NOT NULL DEFAULT 'MEDIUM',
+ALTER TABLE "Repair" ADD COLUMN IF NOT EXISTS "estimatedCompletionDate" TIMESTAMP(3),
+ADD COLUMN IF NOT EXISTS "priority" "Priority" NOT NULL DEFAULT 'MEDIUM',
 ADD COLUMN     "reference" TEXT NOT NULL;
 
 -- AlterTable

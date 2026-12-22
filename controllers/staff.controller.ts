@@ -202,6 +202,9 @@ export const updateStaff = async (req: AuthRequest, res: Response) => {
     if (error?.code === "SELF_ACTION") {
       return res.status(400).json({ error: "Unable to update staff member" });
     }
+    if (error?.code === "REGISTRATION_REVIEW_REQUIRED") {
+      return res.status(409).json({ error: error.message, code: error.code });
+    }
     if (error?.code === "DUPLICATE" && error?.status === 409) {
       const target: string[] = Array.isArray(error.target) ? error.target : [];
       if (target.includes("email")) {

@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from "express";
-import { verifyAccessToken } from "@/utils/jwt.util";
+import { issuedBeforeCutoff, verifyAccessToken } from "@/utils/jwt.util";
+import { AuthError } from "@/utils/authErrors";
 import type { AuthRequest, AuthUser } from "@/types/auth.types";
 import { prisma } from "@/db/prisma";
 import { runAsSystem, runAsUser } from "@/db/rlsContext";
@@ -19,17 +20,24 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
     return res.status(401).json({ success: false, message: "Invalid or expired token" });
   }
 
-  // "Sign out everywhere": tokens issued before the user's last password reset are no longer valid.
   try {
-    // System read: a route that calls authenticate twice must not be limited by the first call's context.
+    // System read (BE-09): a route that calls authenticate twice must not be limited by the first
+    // call's context.
     const user = await runAsSystem(() =>
-      prisma.user.findUnique({ where: { id: claims.sub }, select: { sessionsValidAfter: true } }),
+      prisma.user.findUnique({
+        where: { id: claims.sub },
+        select: { sessionsValidAfter: true, status: true, isActive: true },
+      }),
     );
     if (!user) return res.status(401).json({ success: false, message: "Invalid or expired token" });
-    // iat has 1-second precision: round the cutoff up so a token from the same second as the reset is rejected too.
-    const cutoff = user.sessionsValidAfter ? Math.ceil(user.sessionsValidAfter.getTime() / 1000) : 0;
-    if (!claims.iat || claims.iat < cutoff) {
+    // "Sign out everywhere": tokens issued before the user's last password reset or change are no longer valid.
+    if (issuedBeforeCutoff(claims, user.sessionsValidAfter)) {
       return res.status(401).json({ success: false, code: "SESSION_REVOKED", message: "Your session has ended. Please sign in again." });
+    }
+    // A token stops working as soon as the account is disabled, rejected or no longer approved.
+    if (user.status !== "APPROVED" || !user.isActive) {
+      const err = new AuthError(user.status === "REJECTED" ? "ACCOUNT_REJECTED" : user.status === "PENDING" ? "ACCOUNT_PENDING" : "ACCOUNT_DISABLED");
+      return res.status(err.status).json(err.toJSON());
     }
   } catch (error) {
     return next(error);

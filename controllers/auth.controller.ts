@@ -1,6 +1,6 @@
 import type { CookieOptions, Request, Response } from "express";
 import { ipKeyGenerator } from "express-rate-limit";
-import { signInSchema } from "@/validators/auth/auth.validator";
+import { legacyResetPasswordSchema, resetPasswordSchema, resetValidateQuerySchema, signInSchema } from "@/validators/auth/auth.validator";
 import { signIn as signInUser } from "@/services/auth/signIn.service";
 import { AuthError } from "@/utils/authErrors";
 import { logger } from "@/config/logger.config";
@@ -15,12 +15,13 @@ import {
 import {
   createInitialAdminUser,
   getCurrentUser,
-  loginUser,
+  getLegacyLoginUser,
   logoutSession,
   refreshSession,
   updateCurrentUser,
 } from "@/services/auth/auth.service";
 import type { AuthRequest } from "@/types/auth.types";
+import { PasswordPolicyError, PasswordReusedError } from "@/services/auth/passwordChange.service";
 
 export const REFRESH_COOKIE = "refresh_token";
 
@@ -76,26 +77,43 @@ export const signIn = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Legacy POST /v1/auth/login, kept for existing clients. Runs the BE-02 sign-in (lockout, account
+ * state checks, audit) and returns the old body: { success, user, accessToken, refreshToken }.
+ * No cookie is set: these clients send the refresh token in the body. Accepts remember_me or
+ * rememberMe. Errors use the sign-in codes (401 INVALID_CREDENTIALS, 403 ACCOUNT_*, 429 ...).
+ */
 export const login = async (req: Request, res: Response) => {
-  const { email, password } = req.body as { email?: string; password?: string };
-  if (!email || !password) {
-    console.log(`[LoginController] Missing credentials`);
-    return res.status(400).json({ success: false, message: "email and password are required" });
+  const raw = (req.body ?? {}) as Record<string, unknown>;
+  const parsed = signInSchema.safeParse({
+    email: raw.email,
+    password: raw.password,
+    remember_me: raw.remember_me ?? raw.rememberMe ?? false,
+  });
+  if (!parsed.success) {
+    // Legacy clients were built against 400 here; /sign-in returns 422.
+    return res.status(400).json(new AuthError("VALIDATION_ERROR").toJSON());
   }
 
   try {
-    const { user, tokens } = await loginUser(email, password);
-    return res.status(200).json({ 
-      success: true, 
-      user, 
-      accessToken: tokens.accessToken,
-      refreshToken: tokens.refreshToken 
+    const result = await signInUser(
+      { email: parsed.data.email, password: parsed.data.password, rememberMe: parsed.data.remember_me },
+      { ip: clientIp(req), userAgent: req.get("user-agent") },
+    );
+    const user = await getLegacyLoginUser(result.user.id);
+    return res.status(200).json({
+      success: true,
+      user,
+      accessToken: result.session.access_token,
+      refreshToken: result.refreshToken,
     });
   } catch (error: any) {
-    return res.status(error.status ?? 500).json({
-      success: false,
-      message: error.message ?? "Unexpected failure",
-    });
+    if (error instanceof AuthError) {
+      if (error.details?.retry_after_seconds) res.set("Retry-After", String(error.details.retry_after_seconds));
+      return res.status(error.status).json(error.toJSON());
+    }
+    logger.error({ err: error?.message }, "[Login] unexpected failure");
+    return res.status(500).json({ success: false, code: "INTERNAL_ERROR", message: "Unexpected failure" });
   }
 };
 
@@ -179,7 +197,8 @@ export const createInitialAdmin = async (req: Request, res: Response) => {
 export const forgotPassword = async (req: Request, res: Response) => {
   const email = (req.body as { email?: unknown })?.email;
   if (typeof email !== "string" || !email.trim() || email.length > 320) {
-    return res.status(400).json({ success: false, code: "VALIDATION_ERROR", message: "email is required" });
+    // 422 like every other validation error (PR #5 review).
+    return res.status(422).json({ success: false, code: "VALIDATION_ERROR", message: "email is required" });
   }
 
   try {
@@ -213,7 +232,9 @@ function sendResetError(res: Response, error: any, where: string) {
 /** GET /v1/auth/reset/validate?token= (BE-04) */
 export const validateReset = async (req: Request, res: Response) => {
   try {
-    const token = typeof req.query.token === "string" ? req.query.token : "";
+    const parsed = resetValidateQuerySchema.safeParse(req.query);
+    // A missing, repeated (?token=a&token=b) or oversized token is just an unusable link: 410.
+    const token = parsed.success ? parsed.data.token : "";
     return res.status(200).json(await validateResetToken(token));
   } catch (error) {
     return sendResetError(res, error, "validate");
@@ -222,10 +243,9 @@ export const validateReset = async (req: Request, res: Response) => {
 
 /** POST /v1/auth/reset { token, new_password } -> 204 (BE-04) */
 export const resetPasswordV2 = async (req: Request, res: Response) => {
-  const { token, new_password } = (req.body ?? {}) as { token?: unknown; new_password?: unknown };
-  if (typeof token !== "string" || !token || typeof new_password !== "string") {
-    return sendResetError(res, new ResetError("VALIDATION_ERROR"), "reset");
-  }
+  const parsed = resetPasswordSchema.safeParse(req.body ?? {});
+  if (!parsed.success) return sendResetError(res, new ResetError("VALIDATION_ERROR"), "reset");
+  const { token, new_password } = parsed.data;
   try {
     await resetPasswordWithToken(token, new_password, { ip: clientIp(req), userAgent: req.get("user-agent") });
     res.clearCookie(REFRESH_COOKIE, refreshCookieOptions());
@@ -237,10 +257,11 @@ export const resetPasswordV2 = async (req: Request, res: Response) => {
 
 /** Legacy POST /v1/auth/reset-password { token, password }. Same rules as /auth/reset; kept for older clients. */
 export const resetPassword = async (req: Request, res: Response) => {
-  const { token, password } = (req.body ?? {}) as { token?: unknown; password?: unknown };
-  if (typeof token !== "string" || !token || typeof password !== "string") {
-    return res.status(400).json({ success: false, message: "Token and password are required" });
+  const parsed = legacyResetPasswordSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(422).json({ success: false, code: "VALIDATION_ERROR", message: "Token and password are required" });
   }
+  const { token, password } = parsed.data;
   try {
     await resetPasswordWithToken(token, password, { ip: clientIp(req), userAgent: req.get("user-agent") });
     return res.status(200).json({ success: true, message: "Password has been reset successfully" });
@@ -255,13 +276,20 @@ export const updateMe = async (req: AuthRequest, res: Response) => {
   }
 
   try {
-    const { fullName, password } = req.body;
-    const data = await updateCurrentUser(req.user.id, { fullName, password });
-    return res.status(200).json({ success: true, data });
+    const { fullName, password, current_password } = (req.body ?? {}) as { fullName?: string; password?: string; current_password?: string };
+    const { user, sessionsRevoked } = await updateCurrentUser(req.user.id, { fullName, password, currentPassword: current_password });
+    // A password change signs out everywhere, this session included: the client must sign in again.
+    if (sessionsRevoked) res.clearCookie(REFRESH_COOKIE, refreshCookieOptions());
+    return res.status(200).json({ success: true, data: user, sessions_revoked: sessionsRevoked });
   } catch (error: any) {
-    return res.status(error.status ?? 500).json({
+    if (error instanceof PasswordPolicyError || error instanceof PasswordReusedError) {
+      return res.status(error.status).json(error.toJSON());
+    }
+    const status = typeof error?.status === "number" ? error.status : 500;
+    return res.status(status).json({
       success: false,
-      message: error.message ?? "Failed to update profile",
+      ...(error?.code ? { code: error.code } : {}),
+      message: status === 500 ? "Failed to update profile" : error.message,
     });
   }
 };

@@ -151,6 +151,7 @@ async function main() {
           name: t.name,
           role: "TECHNICIAN",
           isActive: true,
+          status: "APPROVED",
         } as any,
       });
       createdTechs.push(tech);

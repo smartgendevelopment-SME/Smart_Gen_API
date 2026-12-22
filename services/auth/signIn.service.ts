@@ -8,9 +8,10 @@ import { signRegistrationToken, REGISTRATION_TOKEN_TTL_SECONDS } from "@/utils/j
 import { logAuthEvent } from "@/services/auth/authAudit.service";
 import {
   clearFailedAttempts,
-  getLockRemainingSeconds,
   hashEmail,
   recordFailedAttempt,
+  releaseAttempt,
+  reserveAttempt,
 } from "@/services/auth/loginAttempt.service";
 
 export const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 h
@@ -43,11 +44,12 @@ export async function signIn(
   const emailHash = hashEmail(email);
   const audit = { emailHash, ip: ctx.ip, userAgent: ctx.userAgent };
 
-  // 1. Lockout: refuse before looking at the password at all.
-  const lockRemaining = await getLockRemainingSeconds(emailHash, ctx.ip);
-  if (lockRemaining > 0) {
+  // 1. Lockout: reserve this attempt atomically and refuse before looking at the password at all.
+  //    Counting before the password check means parallel requests get at most 5 guesses.
+  const slot = await reserveAttempt(emailHash, ctx.ip);
+  if (!slot.allowed) {
     await logAuthEvent({ ...audit, event: "LOGIN_LOCKED", reason: "attempt_while_locked" });
-    throw new AuthError("TOO_MANY_ATTEMPTS", { retry_after_seconds: lockRemaining });
+    throw new AuthError("TOO_MANY_ATTEMPTS", { retry_after_seconds: slot.retryAfterSeconds });
   }
 
   // 2. Credentials. Always run bcrypt, even for an unknown email.
@@ -95,6 +97,7 @@ export async function signIn(
   // 3. Account state. Only revealed to someone who knows the password.
   const blocked = accountBlockReason(user);
   if (blocked) {
+    await releaseAttempt(emailHash, ctx.ip);
     await logAuthEvent({ ...audit, event: "LOGIN_FAILED", userId: user.id, tenantId: user.tenantId, reason: blocked });
     // Users still in the registration flow get a token that only works on /register/* (BE-07).
     if (REGISTRATION_FLOW_CODES.includes(blocked)) {

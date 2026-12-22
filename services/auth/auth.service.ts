@@ -1,8 +1,10 @@
 import { env } from "@/config/env";
 import { prisma } from "@/db/prisma";
+import { runAsSystem } from "@/db/rlsContext";
 import { randomToken, sha256Base64Url } from "@/utils/crypto.util";
 import { signAccessToken, signRefreshToken, verifyRefreshToken } from "@/utils/jwt.util";
 import bcrypt from "bcrypt";
+import { applyNewPassword, assertPasswordPolicy, PASSWORD_BCRYPT_ROUNDS } from "@/services/auth/passwordChange.service";
 
 import { getUserBranches } from "@/services/auth/branches.service";
 
@@ -88,9 +90,13 @@ export async function createTokensForUser(user: TokenUser, opts: SessionOptions 
   return { accessToken, refreshToken, refreshExpiresAt: expiresAt };
 }
 
-export async function loginUser(email: string, password: string) {
-  const user = await prisma.user.findUnique({
-    where: { email: email.toLowerCase() },
+/**
+ * Response body of the legacy POST /auth/login for a user who has already signed in through
+ * the BE-02 sign-in service (same lockout, account checks and audit). Only builds the old shape.
+ */
+export async function getLegacyLoginUser(userId: string) {
+  const user = await prisma.user.findUniqueOrThrow({
+    where: { id: userId },
     include: {
       shop: {
         select: {
@@ -109,52 +115,23 @@ export async function loginUser(email: string, password: string) {
     },
   });
 
-  if (!user) {
-    console.log(`[AuthService] LOGIN FAILED: User not found for email: ${email}`);
-    throw { status: 401, message: "Invalid credentials" };
-  }
-
-  if (!user.isActive) {
-    console.log(`[AuthService] LOGIN FAILED: User is inactive: ${email}`);
-    throw { status: 401, message: "Invalid credentials" };
-  }
-
-  const ok = await verifyPassword(password, user.password);
-  if (!ok) {
-    console.log(`[AuthService] LOGIN FAILED: Password mismatch for user: ${email}`);
-    throw { status: 401, message: "Invalid credentials" };
-  }
-
-  console.log(`[AuthService] LOGIN SUCCESS: ${email} (Role: ${user.role})`);
-
-  const tokens = await createTokensForUser({
+  return {
     id: user.id,
-    email: user.email ?? email,
+    email: user.email,
+    fullName: user.fullName || user.name,
     role: user.role,
     tenantId: user.tenantId,
     shopId: user.shopId,
-  });
-
-  return {
-    user: {
-      id: user.id,
-      email: user.email,
-      fullName: user.fullName || user.name,
-      role: user.role,
-      tenantId: user.tenantId,
-      shopId: user.shopId,
-      shopCode: (user as any).shop?.shopCode ?? null,
-      shopName: (user as any).shop?.name ?? null,
-      shopEmail: (user as any).shop?.email ?? null,
-      shopPhone: (user as any).shop?.phone ?? null,
-      shopAddress: (user as any).shop?.address ?? null,
-      shopCity: (user as any).shop?.city ?? null,
-      shopCountry: (user as any).shop?.country ?? null,
-      shopPostalCode: (user as any).shop?.postalCode ?? null,
-      shopTaxNumber: (user as any).shop?.taxNumber ?? null,
-      shopWebsite: (user as any).shop?.website ?? null,
-    },
-    tokens,
+    shopCode: user.shop?.shopCode ?? null,
+    shopName: user.shop?.name ?? null,
+    shopEmail: user.shop?.email ?? null,
+    shopPhone: user.shop?.phone ?? null,
+    shopAddress: user.shop?.address ?? null,
+    shopCity: user.shop?.city ?? null,
+    shopCountry: user.shop?.country ?? null,
+    shopPostalCode: user.shop?.postalCode ?? null,
+    shopTaxNumber: user.shop?.taxNumber ?? null,
+    shopWebsite: user.shop?.website ?? null,
   };
 }
 
@@ -308,6 +285,7 @@ export async function getCurrentUser(userId: string) {
 }
 
 export async function createInitialAdminUser(email: string, password: string, tenantName: string) {
+  assertPasswordPolicy(password);
   const existingAdmin = await prisma.user.findFirst({
     where: { role: "ADMIN" },
   });
@@ -328,6 +306,7 @@ export async function createInitialAdminUser(email: string, password: string, te
       fullName: fallbackFullName,
       password: passwordHash,
       role: "ADMIN",
+      status: "APPROVED",
       tenantId: tenant.id,
     },
     select: { id: true, email: true, role: true, tenantId: true, shopId: true, createdAt: true },
@@ -336,23 +315,49 @@ export async function createInitialAdminUser(email: string, password: string, te
   return user;
 }
 
-export async function updateCurrentUser(userId: string, data: { fullName?: string; password?: string }) {
-  const updateData: any = {};
-  
-  if (data.fullName) {
-    updateData.fullName = data.fullName;
-    updateData.name = data.fullName; // Sync both name fields if they exist
-  }
-  
-  if (data.password) {
-    updateData.password = await hashPassword(data.password);
+/**
+ * PATCH /auth/me. Changing the password needs the current one, follows the same policy and history
+ * rules as a reset, and signs the user out everywhere (this session included): they sign in again.
+ */
+export async function updateCurrentUser(
+  userId: string,
+  data: { fullName?: string; password?: string; currentPassword?: string },
+): Promise<{ user: { id: string; email: string | null; fullName: string; role: string; tenantId: string; shopId: string | null }; sessionsRevoked: boolean }> {
+  let newHash: string | null = null;
+  if (data.password !== undefined) {
+    if (typeof data.password !== "string" || !data.password) throw { status: 422, code: "VALIDATION_ERROR", message: "password must be a non-empty string" };
+    if (typeof data.currentPassword !== "string" || !data.currentPassword) {
+      throw { status: 422, code: "CURRENT_PASSWORD_REQUIRED", message: "current_password is required to change the password" };
+    }
+    assertPasswordPolicy(data.password);
+    newHash = await bcrypt.hash(data.password, PASSWORD_BCRYPT_ROUNDS);
   }
 
-  const user = await prisma.user.update({
-    where: { id: userId },
-    data: updateData,
-    select: { id: true, email: true, fullName: true, role: true, tenantId: true, shopId: true }
-  });
-
-  return user;
+  // BE-09: runs as system. It only touches the caller's own row (userId comes from the verified
+  // token), and the password change also writes system-only tables (password_history,
+  // RefreshToken, login_attempts) that the app_user role may not touch.
+  return runAsSystem(() => prisma.$transaction(
+    async (tx) => {
+      if (newHash) {
+        const account = await tx.user.findUnique({ where: { id: userId }, select: { id: true, email: true, password: true } });
+        if (!account) throw { status: 404, message: "User not found" };
+        if (!(await verifyPassword(data.currentPassword!, account.password))) {
+          throw { status: 422, code: "CURRENT_PASSWORD_INCORRECT", message: "The current password is incorrect" };
+        }
+        await applyNewPassword(tx, account, data.password!, newHash);
+      }
+      const updateData: Record<string, unknown> = {};
+      if (data.fullName) {
+        updateData.fullName = data.fullName;
+        updateData.name = data.fullName; // Sync both name fields if they exist
+      }
+      const user = await tx.user.update({
+        where: { id: userId },
+        data: updateData,
+        select: { id: true, email: true, fullName: true, role: true, tenantId: true, shopId: true },
+      });
+      return { user, sessionsRevoked: newHash !== null };
+    },
+    { timeout: 15_000 },
+  ));
 }

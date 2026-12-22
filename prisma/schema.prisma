@@ -30,6 +30,9 @@ enum AuthAuditEvent {
   LOGIN_FAILED
   LOGIN_LOCKED
   REGISTRATION_SUBMITTED
+  REQUEST_APPROVED
+  REQUEST_REJECTED
+  PASSWORD_RESET_REQUESTED
 }
 
 enum StaffRegistrationStatus {
@@ -170,6 +173,8 @@ model User {
   isEmailVerified Boolean  @default(false)
   /// Account lifecycle used by sign-in. Kept in sync with isActive.
   status          UserStatus @default(PENDING)
+  /// Company owner: can manage every branch of the tenant. Other ADMINs are scoped by user_branch_roles.
+  isSuperAdmin    Boolean    @default(false)
   twoFactorEnabled Boolean @default(false)
   twoFactorSecret  String?
   createdAt       DateTime @default(now())
@@ -203,17 +208,18 @@ model User {
 
 
 model PasswordResetToken {
-  id        String   @id @default(cuid())
+  id        String    @id @default(cuid())
   userId    String
-  token     String   @unique
+  /// SHA-256 (hex) of the token sent by email. The token itself is never stored.
+  tokenHash String    @unique
   expiresAt DateTime
-  used      Boolean  @default(false)
-  createdAt DateTime @default(now())
+  /// Set when the token is used, or when a newer reset request replaces it.
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
-  @@index([token])
 }
 
 model RefreshToken {
@@ -742,6 +748,8 @@ model AuthAuditLog {
   ip        String?
   userAgent String?        @map("user_agent")
   reason    String?
+  /// Who performed the action, when it is not the user themselves (e.g. the approving admin)
+  actorId   String?        @map("actor_id")
   createdAt DateTime       @default(now()) @map("created_at")
 
   @@index([userId])
@@ -828,4 +836,32 @@ model IdempotencyKey {
 
   @@unique([userId, endpoint, key])
   @@map("idempotency_keys")
+}
+
+/// Role a user holds in a branch. Written when a registration request is approved (BE-08).
+model UserBranchRole {
+  id          String   @id @default(cuid())
+  userId      String   @map("user_id")
+  tenantId    String   @map("tenant_id")
+  shopId      String   @map("shop_id")
+  role        UserRole
+  grantedById String?  @map("granted_by_id")
+  grantedAt   DateTime @default(now()) @map("granted_at")
+
+  @@unique([userId, shopId])
+  @@index([shopId, role])
+  @@index([tenantId])
+  @@map("user_branch_roles")
+}
+
+/// One row per accepted forgot-password request (known or unknown email). Used for rate limits (BE-03).
+model PasswordResetRequest {
+  id        String   @id @default(cuid())
+  emailHash String   @map("email_hash")
+  ip        String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([emailHash, createdAt])
+  @@index([ip, createdAt])
+  @@map("password_reset_requests")
 }

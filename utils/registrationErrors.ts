@@ -12,6 +12,10 @@ export const REGISTRATION_ERRORS = {
   REGISTRATION_CLOSED: { status: 403, message: "This branch is not accepting registrations" },
   BRANCH_NOT_FOUND: { status: 404, message: "Branch not found for this company" },
   REQUEST_EXISTS: { status: 409, message: "You already have a pending or approved registration request" },
+  // BE-08 admin review
+  NOT_BRANCH_ADMIN: { status: 403, message: "You are not an admin of this branch" },
+  REQUEST_NOT_FOUND: { status: 404, message: "Registration request not found" },
+  INVALID_STATE: { status: 409, message: "Only pending requests can be approved or rejected" },
   VALIDATION_ERROR: { status: 422, message: "Some fields are invalid" },
   IDEMPOTENCY_KEY_MISMATCH: {
     status: 422,

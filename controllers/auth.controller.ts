@@ -5,13 +5,17 @@ import { signIn as signInUser } from "@/services/auth/signIn.service";
 import { AuthError } from "@/utils/authErrors";
 import { logger } from "@/config/logger.config";
 import {
+  completePasswordReset,
+  requestPasswordReset,
+  RESET_COOLDOWN_SECONDS,
+  ResetRateLimitError,
+} from "@/services/auth/passwordReset.service";
+import {
   createInitialAdminUser,
   getCurrentUser,
   getLegacyLoginUser,
   logoutSession,
   refreshSession,
-  requestPasswordReset,
-  completePasswordReset,
   updateCurrentUser,
 } from "@/services/auth/auth.service";
 import type { AuthRequest } from "@/types/auth.types";
@@ -186,23 +190,33 @@ export const createInitialAdmin = async (req: Request, res: Response) => {
   }
 };
 
+/** POST /v1/auth/forgot-password (BE-03). Same response for known and unknown emails. */
 export const forgotPassword = async (req: Request, res: Response) => {
-  const { email } = req.body as { email?: string };
-  if (!email) {
-    return res.status(400).json({ success: false, message: "Email is required" });
+  const email = (req.body as { email?: unknown })?.email;
+  if (typeof email !== "string" || !email.trim() || email.length > 320) {
+    // 422 like every other validation error (PR #5 review).
+    return res.status(422).json({ success: false, code: "VALIDATION_ERROR", message: "email is required" });
   }
 
   try {
-    await requestPasswordReset(email);
+    await requestPasswordReset(email, { ip: clientIp(req), userAgent: req.get("user-agent") });
     return res.status(200).json({
       success: true,
-      message: "If an account with that email exists, a reset link has been sent.",
+      message: "If an account exists for that email, we've sent a link to reset your password.",
+      cooldown_seconds: RESET_COOLDOWN_SECONDS,
     });
   } catch (error: any) {
-    return res.status(error.status ?? 500).json({
-      success: false,
-      message: error.message ?? "Failed to process forgot password request",
-    });
+    if (error instanceof ResetRateLimitError) {
+      res.set("Retry-After", String(error.retryAfterSeconds));
+      return res.status(429).json({
+        success: false,
+        code: "TOO_MANY_REQUESTS",
+        message: "Please wait before requesting another reset link.",
+        retry_after_seconds: error.retryAfterSeconds,
+      });
+    }
+    logger.error({ err: error?.message }, "[ForgotPassword] unexpected failure");
+    return res.status(500).json({ success: false, code: "INTERNAL_ERROR", message: "Unexpected failure" });
   }
 };
 
@@ -219,9 +233,12 @@ export const resetPassword = async (req: Request, res: Response) => {
       message: "Password has been reset successfully",
     });
   } catch (error: any) {
-    return res.status(error.status ?? 500).json({
+    // Service errors are plain { status, message, code? } objects; anything else is a 500.
+    const status = typeof error?.status === "number" ? error.status : 500;
+    return res.status(status).json({
       success: false,
-      message: error.message ?? "Failed to reset password",
+      ...(error?.code ? { code: error.code } : {}),
+      message: status === 500 ? "Failed to reset password" : error.message,
     });
   }
 };

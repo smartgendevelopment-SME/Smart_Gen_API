@@ -65,6 +65,7 @@ export async function signIn(
       shopId: true,
       isActive: true,
       isEmailVerified: true,
+      isSuperAdmin: true,
       status: true,
       _count: { select: { emailVerificationTokens: true } },
     },

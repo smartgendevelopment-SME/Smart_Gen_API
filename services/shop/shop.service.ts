@@ -123,6 +123,7 @@ export const shopRegister = async (
         password: hashedPassword,
         role: "ADMIN",
         status: "APPROVED",
+        isSuperAdmin: true, // shop owner
       },
       select: {
         id: true,

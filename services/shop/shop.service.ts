@@ -9,6 +9,7 @@ import {
 } from "@/types/dto/shop.dto";
 import { logger } from "@/config/logger.config";
 import bcrypt from "bcrypt";
+import { assertPasswordPolicy } from "@/services/auth/passwordChange.service";
 import crypto from "crypto";
 import { v4 as uuidv4 } from "uuid";
 
@@ -88,6 +89,7 @@ export const shopRegister = async (
 
   logger.info(`[shopRegister] -> Starting registration for shop: ${shop_name}`);
 
+  assertPasswordPolicy(owner.password);
   const hashedPassword = await bcrypt.hash(owner.password, 10);
 
   logger.info(`[shopRegister] -> Starting atomic transaction`);
@@ -122,6 +124,7 @@ export const shopRegister = async (
         email: owner.email,
         password: hashedPassword,
         role: "ADMIN",
+        isSuperAdmin: true, // shop owner
         status: "APPROVED",
         isSuperAdmin: true, // shop owner
       },

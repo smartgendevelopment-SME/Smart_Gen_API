@@ -1,5 +1,28 @@
 import { getEnv } from "@/utils/env.util";
 
+/**
+ * Base URL of the web app, used for every link we email (reset password, sign-in, payment...).
+ * Validated at startup so a missing or relative value fails fast instead of sending broken links:
+ * required and https in production; defaults to http://localhost:3000 elsewhere.
+ */
+function frontendUrl(): string {
+  const isProd = process.env.NODE_ENV === "production";
+  const raw = (process.env.FRONTEND_URL ?? "").trim().replace(/\/+$/, "");
+  if (!raw) {
+    if (isProd) throw new Error("FRONTEND_URL is required in production (base URL for links in emails)");
+    return "http://localhost:3000";
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`FRONTEND_URL must be an absolute URL, got "${raw}"`);
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("FRONTEND_URL must be an http(s) URL");
+  if (isProd && url.protocol !== "https:") throw new Error("FRONTEND_URL must use https in production");
+  return raw;
+}
+
 export const env = {
   NODE_ENV: getEnv("NODE_ENV", { defaultValue: "development" }),
 
@@ -37,6 +60,17 @@ export const env = {
   REFRESH_TOKEN_EXPIRY: getEnv("REFRESH_TOKEN_EXPIRY", {
     defaultValue: "7d",
   }),
+
+  /**
+   * Key for hashing emails in login_attempts and auth_audit_logs. Separate from the JWT secret, so
+   * rotating ACCESS_TOKEN_SECRET doesn't reset lockout counters or break audit correlation.
+   * Falls back to ACCESS_TOKEN_SECRET when unset (same hashes as before).
+   */
+  EMAIL_HASH_SECRET: getEnv("EMAIL_HASH_SECRET", {
+    defaultValue: "",
+  }),
+
+  FRONTEND_URL: frontendUrl(),
 
   JWT_ISSUER: getEnv("JWT_ISSUER", {
     defaultValue: "crezio-api",

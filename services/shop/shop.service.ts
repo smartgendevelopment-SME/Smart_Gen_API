@@ -126,7 +126,6 @@ export const shopRegister = async (
         role: "ADMIN",
         isSuperAdmin: true, // shop owner
         status: "APPROVED",
-        isSuperAdmin: true, // shop owner
       },
       select: {
         id: true,

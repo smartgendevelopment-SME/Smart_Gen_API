@@ -3,6 +3,7 @@ import { issuedBeforeCutoff, verifyAccessToken } from "@/utils/jwt.util";
 import { AuthError } from "@/utils/authErrors";
 import type { AuthRequest, AuthUser } from "@/types/auth.types";
 import { prisma } from "@/db/prisma";
+import { runAsSystem, runAsUser } from "@/db/rlsContext";
 
 export async function authenticate(req: Request, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
@@ -20,10 +21,14 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
   }
 
   try {
-    const user = await prisma.user.findUnique({
-      where: { id: claims.sub },
-      select: { sessionsValidAfter: true, status: true, isActive: true },
-    });
+    // System read (BE-09): a route that calls authenticate twice must not be limited by the first
+    // call's context.
+    const user = await runAsSystem(() =>
+      prisma.user.findUnique({
+        where: { id: claims.sub },
+        select: { sessionsValidAfter: true, status: true, isActive: true },
+      }),
+    );
     if (!user) return res.status(401).json({ success: false, message: "Invalid or expired token" });
     // "Sign out everywhere": tokens issued before the user's last password reset or change are no longer valid.
     if (issuedBeforeCutoff(claims, user.sessionsValidAfter)) {
@@ -45,7 +50,8 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
     tenantId: claims.tenantId,
     shopId: claims.shopId,
   };
-  return next();
+  // BE-09: from here on, every query of this request runs under row-level security for this user.
+  return runAsUser(claims.sub, () => next());
 }
 
 export function authorizeRoles(...roles: Array<AuthUser["role"]>) {

@@ -174,6 +174,45 @@ describe("forgot password -> email link", () => {
   });
 });
 
+describe("forgot password limits (PR #7 review)", () => {
+  test("the cooldown gives the same answers for an unknown email as for a known one", async () => {
+    const u = await addUser("be04t_cool");
+    const unknown = "nobody@be04.test";
+    const k1 = await api("POST", "/v1/auth/forgot-password", { body: { email: u.email } });
+    const n1 = await api("POST", "/v1/auth/forgot-password", { body: { email: unknown } });
+    assert.equal(k1.status, 200);
+    assert.equal(n1.status, 200);
+    assert.deepEqual(n1.body, k1.body, "first request: same body");
+
+    const k2 = await api("POST", "/v1/auth/forgot-password", { body: { email: u.email } });
+    const n2 = await api("POST", "/v1/auth/forgot-password", { body: { email: unknown } });
+    assert.equal(k2.status, 429);
+    assert.equal(n2.status, 429, "an unknown email is limited too, so the 429 reveals nothing");
+    assert.equal(n2.body.code, k2.body.code);
+    assert.deepEqual(Object.keys(n2.body).sort(), Object.keys(k2.body).sort());
+    assert.ok(Number(k2.headers.get("retry-after")) > 0);
+    assert.ok(Number(n2.headers.get("retry-after")) > 0);
+  });
+});
+
+describe("audit IP (PR #7 review)", () => {
+  test("audit rows store the client's real IPv6 address; lockout counters use the /56 key", async () => {
+    const u = await addUser("be04t_ipv6");
+    const port = (server.address() as AddressInfo).port;
+    const res = await fetch(`http://[::1]:${port}/api/v1/auth/sign-in`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: u.email, password: "Wrong#Passw0rd!" }),
+    });
+    assert.equal(res.status, 401);
+    const { hashEmail } = await import("@/services/auth/loginAttempt.service");
+    const audit = await prisma.authAuditLog.findFirst({ where: { userId: u.id, event: "LOGIN_FAILED" } });
+    assert.equal(audit?.ip, "::1", "the real address, not ::/56");
+    const attempt = await prisma.loginAttempt.findFirst({ where: { emailHash: hashEmail(u.email) } });
+    assert.equal(attempt?.ip, "::/56", "the counter is keyed by the /56 prefix");
+  });
+});
+
 describe("GET /auth/reset/validate", () => {
   test("200 { email_masked } for a usable link", async () => {
     const u = await addUser("be04t_validate");
@@ -359,6 +398,27 @@ describe("other places that set a password", () => {
     const name = await api("PATCH", "/v1/auth/me", { token: s2.access, body: { fullName: "New Name" } });
     assert.equal(name.body.sessions_revoked, false);
     assert.equal((await api("GET", "/v1/auth/me", { token: s2.access })).status, 200);
+  });
+
+  test("an admin setting a staff member's password under RLS: history kept, the staff member signed out", async () => {
+    const admin = await addUser("be04t_staffadmin", { role: "ADMIN" });
+    const staff = await addUser("be04t_staffpw");
+    const a = await signIn(admin.email);
+    const st = await signIn(staff.email);
+
+    const weak = await api("PUT", `/v1/staff/${staff.id}`, { token: a.access, body: { password: "weakpassword" } });
+    assert.equal(weak.status, 422);
+    assert.equal(weak.body.code, "PASSWORD_POLICY");
+    const ok = await api("PUT", `/v1/staff/${staff.id}`, { token: a.access, body: { password: NEW_PASSWORD } });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal((await api("GET", "/v1/auth/me", { token: st.access })).body.code, "SESSION_REVOKED");
+    assert.equal(await prisma.refreshToken.count({ where: { userId: staff.id, revokedAt: null } }), 0);
+    const history = await prisma.$queryRawUnsafe<Array<{ n: number }>>(
+      `SELECT count(*)::int AS n FROM password_history WHERE user_id = $1`,
+      staff.id,
+    );
+    assert.equal(history[0].n, 1, "the old password went to password_history");
+    await signIn(staff.email, NEW_PASSWORD);
   });
 
   test("an admin creating staff gets 422 PASSWORD_POLICY for a weak password; emails are stored lowercase", async () => {

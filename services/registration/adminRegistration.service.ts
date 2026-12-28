@@ -1,5 +1,6 @@
 import type { Prisma, UserRole } from "@prisma/client";
 import { prisma } from "@/db/prisma";
+import { runAsSystem } from "@/db/rlsContext";
 import { logger } from "@/config/logger.config";
 import { RegistrationError } from "@/utils/registrationErrors";
 import { getAdminBranchIds } from "@/services/auth/branches.service";
@@ -15,21 +16,39 @@ type Actor = {
 };
 
 /** The caller, re-read from the database (the JWT may be stale). Must be an active, approved user. */
-async function loadActor(actorId: string, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<Actor> {
-  const actor = await db.user.findUnique({
-    where: { id: actorId },
-    select: { id: true, role: true, tenantId: true, shopId: true, isSuperAdmin: true, status: true, isActive: true },
-  });
+/**
+ * Outside a transaction the lookup runs as system (BE-09), so the explicit checks decide 403 vs 404.
+ * Inside the approve/reject transaction it runs in the caller's RLS context: they can always read
+ * their own row.
+ */
+async function loadActor(actorId: string, db?: Prisma.TransactionClient): Promise<Actor> {
+  const select = { id: true, role: true, tenantId: true, shopId: true, isSuperAdmin: true, status: true, isActive: true } as const;
+  const actor = db
+    ? await db.user.findUnique({ where: { id: actorId }, select })
+    : await runAsSystem(() => prisma.user.findUnique({ where: { id: actorId }, select }));
   if (!actor || actor.status !== "APPROVED" || !actor.isActive) throw new RegistrationError("NOT_BRANCH_ADMIN");
   return actor;
+}
+
+/**
+ * Pre-check before the transaction, as system: 404 outside the actor's company, 403 outside their
+ * branches. Under RLS another branch's request would be invisible and give 404 instead of 403.
+ */
+async function precheckRequestForAdmin(actorId: string, requestId: string) {
+  const actor = await loadActor(actorId);
+  const request = await runAsSystem(() => prisma.staffRegistrationRequest.findUnique({ where: { id: requestId } }));
+  if (!request || request.tenantId !== actor.tenantId) throw new RegistrationError("REQUEST_NOT_FOUND");
+  const adminOf = await runAsSystem(() => getAdminBranchIds(actor));
+  if (adminOf !== "all" && !adminOf.includes(request.shopId)) throw new RegistrationError("NOT_BRANCH_ADMIN");
 }
 
 /**
  * Inside the approve/reject transaction (PR #4 review): locks the request row, so two admins (or two
  * clicks) can't both act on it, then re-checks the admin with the same lock held: the actor row is
  * locked FOR SHARE, so a parallel demotion or disable waits for this decision or happens first and
- * is seen here. Same answers as before the lock: 404 outside the company, 403 outside the admin's
- * branches, 409 when the request is no longer pending.
+ * is seen here. Runs in the caller's RLS context, so a request they can no longer update is not
+ * found. Same answers as the pre-check: 404 outside the company, 403 outside the admin's branches,
+ * 409 when the request is no longer pending.
  */
 async function lockRequestForAdmin(tx: Prisma.TransactionClient, actorId: string, requestId: string) {
   await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${actorId} FOR SHARE`;
@@ -136,6 +155,7 @@ export async function listRegistrations(
 // ── Approve ───────────────────────────────────────────────────────────────
 
 export async function approveRegistration(actorId: string, requestId: string, roleKey?: UserRole) {
+  await precheckRequestForAdmin(actorId, requestId);
   const now = new Date();
 
   const { applicant, request, role } = await prisma.$transaction(async (tx) => {
@@ -189,6 +209,7 @@ export async function approveRegistration(actorId: string, requestId: string, ro
 // ── Reject ────────────────────────────────────────────────────────────────
 
 export async function rejectRegistration(actorId: string, requestId: string, reason: string) {
+  await precheckRequestForAdmin(actorId, requestId);
   const now = new Date();
 
   const { applicant, request } = await prisma.$transaction(async (tx) => {

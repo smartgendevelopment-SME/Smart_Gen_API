@@ -1,5 +1,6 @@
 import { env } from "@/config/env";
 import { prisma } from "@/db/prisma";
+import { runAsSystem } from "@/db/rlsContext";
 import { randomToken, sha256Base64Url } from "@/utils/crypto.util";
 import { signAccessToken, signRefreshToken, verifyRefreshToken } from "@/utils/jwt.util";
 import bcrypt from "bcrypt";
@@ -332,7 +333,10 @@ export async function updateCurrentUser(
     newHash = await bcrypt.hash(data.password, PASSWORD_BCRYPT_ROUNDS);
   }
 
-  return prisma.$transaction(
+  // BE-09: runs as system. It only touches the caller's own row (userId comes from the verified
+  // token), and the password change also writes system-only tables (password_history,
+  // RefreshToken, login_attempts) that the app_user role may not touch.
+  return runAsSystem(() => prisma.$transaction(
     async (tx) => {
       if (newHash) {
         const account = await tx.user.findUnique({ where: { id: userId }, select: { id: true, email: true, password: true } });
@@ -355,5 +359,5 @@ export async function updateCurrentUser(
       return { user, sessionsRevoked: newHash !== null };
     },
     { timeout: 15_000 },
-  );
+  ));
 }

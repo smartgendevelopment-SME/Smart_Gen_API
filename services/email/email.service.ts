@@ -1,7 +1,18 @@
 import { prisma } from "@/db/prisma";
+import { runAsSystem } from "@/db/rlsContext";
 import { transporter } from "@/config/email.config";
 import { logger } from "@/config/logger.config";
 import { env } from "@/config/env";
+
+/**
+ * BE-09: EmailLog is service-role only (no RLS access for app users), so log writes run as system.
+ * The query is awaited inside the callback because Prisma queries are lazy: they must
+ * start while the system context is still active.
+ */
+const emailLog = {
+  create: (args: Parameters<typeof prisma.emailLog.create>[0]) =>
+    runAsSystem(async () => await prisma.emailLog.create(args)),
+};
 
 const MAX_RETRIES = 3;
 const RETRY_DELAY_MS = 2000;
@@ -55,17 +66,22 @@ interface LogTarget {
  */
 async function logEmail(data: LogTarget & { email: string; status: "SENT" | "FAILED"; attempts: number; error?: string }) {
   try {
-    await prisma.emailLog.create({ data });
+    await emailLog.create({ data });
   } catch (error: any) {
     logger.warn({ err: error?.message, type: data.type }, "[Email] could not write email log");
   }
 }
 
-/** Sends with retries, logs the outcome, and throws the last error if every attempt fails. */
+/** SMTP 5xx replies are permanent (bad address, bad credentials), so retrying cannot help. */
+const isPermanentError = (error: any) => Number(error?.responseCode) >= 500;
+
+/** Sends with retries, logs the outcome, and throws the last error if it cannot be sent. */
 async function deliver(mail: Mail, log?: LogTarget): Promise<void> {
   let lastError: any;
+  let attempts = 0;
 
-  for (let attempts = 1; attempts <= MAX_RETRIES; attempts++) {
+  while (attempts < MAX_RETRIES) {
+    attempts++;
     try {
       await transporter.sendMail({ from: process.env.SMTP_FROM, ...mail });
       if (log) await logEmail({ ...log, email: mail.to, status: "SENT", attempts });
@@ -73,13 +89,14 @@ async function deliver(mail: Mail, log?: LogTarget): Promise<void> {
     } catch (error: any) {
       lastError = error;
       logger.warn({ err: error?.message, type: log?.type, attempts }, "[Email] send attempt failed");
-      if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS);
+      if (isPermanentError(error)) break;
+      if (attempts < MAX_RETRIES) await sleep(RETRY_DELAY_MS * attempts);
     }
   }
 
   if (log) {
     const error = String(lastError?.message ?? lastError).slice(0, 500);
-    await logEmail({ ...log, email: mail.to, status: "FAILED", attempts: MAX_RETRIES, error });
+    await logEmail({ ...log, email: mail.to, status: "FAILED", attempts, error });
   }
   throw lastError;
 }
@@ -157,18 +174,18 @@ export const sendPasswordChangedEmail = async (userId: string, email: string, na
 export const sendAdminApprovalEmail = async (request: any) => {
   const adminEmail = process.env.ADMIN_EMAIL || "admin@futuracareers.tech";
   const url = `${env.FRONTEND_URL}/admin/approve-registration?token=${encodeURIComponent(request.approvalToken)}`;
-  const data = request.fullData;
+  const data = request.fullData ?? {};
   printDevLink("Admin approval", adminEmail, url);
 
   const rows = [
     ["Shop Name", request.shopName],
     ["Owner Name", request.ownerName],
     ["Owner Email", request.ownerEmail],
-    ["Location", `${data.city}, ${data.country}`],
+    ["Location", [data.city, data.country].filter(Boolean).join(", ")],
     ["Phone", data.phone],
     ["Plan", data.plan],
   ]
-    .map(([label, value]) => `<p><strong>${label}:</strong> ${escapeHtml(value)}</p>`)
+    .map(([label, value]) => `<p><strong>${label}:</strong> ${escapeHtml(value || "Not provided")}</p>`)
     .join("");
 
   await deliver({

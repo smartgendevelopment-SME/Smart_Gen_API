@@ -1,5 +1,6 @@
 import { env } from "@/config/env";
 import { prisma } from "@/db/prisma";
+import { getDbContext, runAsSystem } from "@/db/rlsContext";
 import type {
   RegisterStaffRequestDto,
   RegisterStaffResponseDto,
@@ -262,8 +263,19 @@ export const updateStaffMember = async (
     updateData.status = data.isActive ? "APPROVED" : "DISABLED";
   }
 
+  // BE-09: setting a password also writes system-only tables (password_history, RefreshToken,
+  // login_attempts), so that transaction runs as system. RLS still decides first: the caller's own
+  // context must be allowed to update the staff member's row, or it is 404 as before.
+  if (passwordHash !== undefined && getDbContext()?.kind === "user") {
+    const visible = await prisma.$transaction((tx) =>
+      tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "User" WHERE id = ${targetId} FOR UPDATE`,
+    );
+    if (visible.length === 0) throw { status: 404, code: "NOT_FOUND" };
+  }
+  const inContext = <T>(fn: () => Promise<T>) => (passwordHash !== undefined ? runAsSystem(fn) : fn());
+
   try {
-    await prisma.$transaction(async (tx) => {
+    await inContext(() => prisma.$transaction(async (tx) => {
       // A pending registration request is decided in registration review, not here (PR #3).
       if (data.isActive === true) await assertNoPendingRequest(tx, targetId);
       if (data.isActive === false) await rejectPendingRequestOnDisable(tx, targetId, actorUserId);
@@ -275,7 +287,7 @@ export const updateStaffMember = async (
         const account = await tx.user.findUniqueOrThrow({ where: { id: targetId }, select: { id: true, email: true, password: true } });
         await applyNewPassword(tx, account, data.password!, passwordHash);
       }
-    });
+    }));
   } catch (error: any) {
     if (error.code === "P2002") {
       const target = Array.isArray(error.meta?.target)

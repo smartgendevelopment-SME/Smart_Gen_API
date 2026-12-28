@@ -37,10 +37,14 @@ function refreshCookieOptions(expiresAt?: Date): CookieOptions {
   };
 }
 
-function clientIp(req: Request): string {
+/**
+ * Request details passed to the services. `ip` is the client address as Express resolved it (trust
+ * proxy) and is what audit rows store. `ipKey` groups IPv6 addresses by /56, so rotating within one
+ * allocation doesn't reset a counter; it is used only for rate limits and lockouts (PR #7 review).
+ */
+function requestCtx(req: Request): { ip: string; ipKey: string; userAgent?: string } {
   const ip = req.ip ?? req.socket.remoteAddress ?? "unknown";
-  // Groups IPv6 addresses by /56 so rotating within one allocation doesn't reset the counter.
-  return ip === "unknown" ? ip : ipKeyGenerator(ip);
+  return { ip, ipKey: ip === "unknown" ? ip : ipKeyGenerator(ip), userAgent: req.get("user-agent") };
 }
 
 /** POST /v1/auth/sign-in (BE-02) */
@@ -54,7 +58,7 @@ export const signIn = async (req: Request, res: Response) => {
   try {
     const result = await signInUser(
       { email: parsed.data.email, password: parsed.data.password, rememberMe: parsed.data.remember_me },
-      { ip: clientIp(req), userAgent: req.get("user-agent") },
+      requestCtx(req),
     );
 
     res.cookie(REFRESH_COOKIE, result.refreshToken, refreshCookieOptions(result.refreshExpiresAt));
@@ -98,7 +102,7 @@ export const login = async (req: Request, res: Response) => {
   try {
     const result = await signInUser(
       { email: parsed.data.email, password: parsed.data.password, rememberMe: parsed.data.remember_me },
-      { ip: clientIp(req), userAgent: req.get("user-agent") },
+      requestCtx(req),
     );
     const user = await getLegacyLoginUser(result.user.id);
     return res.status(200).json({
@@ -202,7 +206,7 @@ export const forgotPassword = async (req: Request, res: Response) => {
   }
 
   try {
-    await requestPasswordReset(email, { ip: clientIp(req), userAgent: req.get("user-agent") });
+    await requestPasswordReset(email, requestCtx(req));
     return res.status(200).json({
       success: true,
       message: "If an account exists for that email, we've sent a link to reset your password.",
@@ -247,7 +251,7 @@ export const resetPasswordV2 = async (req: Request, res: Response) => {
   if (!parsed.success) return sendResetError(res, new ResetError("VALIDATION_ERROR"), "reset");
   const { token, new_password } = parsed.data;
   try {
-    await resetPasswordWithToken(token, new_password, { ip: clientIp(req), userAgent: req.get("user-agent") });
+    await resetPasswordWithToken(token, new_password, requestCtx(req));
     res.clearCookie(REFRESH_COOKIE, refreshCookieOptions());
     return res.status(204).send();
   } catch (error) {
@@ -263,7 +267,7 @@ export const resetPassword = async (req: Request, res: Response) => {
   }
   const { token, password } = parsed.data;
   try {
-    await resetPasswordWithToken(token, password, { ip: clientIp(req), userAgent: req.get("user-agent") });
+    await resetPasswordWithToken(token, password, requestCtx(req));
     return res.status(200).json({ success: true, message: "Password has been reset successfully" });
   } catch (error) {
     return sendResetError(res, error, "reset-password");

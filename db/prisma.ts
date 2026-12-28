@@ -1,8 +1,9 @@
 import { PrismaClient } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
-import { Pool } from "pg";
+import { RlsPool } from "@/db/rlsPool";
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+// BE-09: queries inside an authenticated request run as the RLS role (see db/rlsPool.ts).
+const pool = new RlsPool({ connectionString: process.env.DATABASE_URL });
 
 export const prisma = new PrismaClient({
   adapter: new PrismaPg(pool),

@@ -89,67 +89,69 @@ export async function listRegistrations(
   q: { branch_id?: string; status: "pending" | "approved" | "rejected" | "all"; page: number; page_size: number },
 ) {
   const actor = await loadActor(actorId);
-  const adminOf = await getAdminBranchIds(actor);
+  return runAsSystem(async () => {
+    const adminOf = await getAdminBranchIds(actor);
 
-  let shopFilter: Prisma.StaffRegistrationRequestWhereInput["shopId"];
-  if (q.branch_id) {
-    if (adminOf !== "all" && !adminOf.includes(q.branch_id)) throw new RegistrationError("NOT_BRANCH_ADMIN");
-    shopFilter = q.branch_id;
-  } else if (adminOf !== "all") {
-    if (adminOf.length === 0) throw new RegistrationError("NOT_BRANCH_ADMIN");
-    shopFilter = { in: adminOf };
-  }
+    let shopFilter: Prisma.StaffRegistrationRequestWhereInput["shopId"];
+    if (q.branch_id) {
+      if (adminOf !== "all" && !adminOf.includes(q.branch_id)) throw new RegistrationError("NOT_BRANCH_ADMIN");
+      shopFilter = q.branch_id;
+    } else if (adminOf !== "all") {
+      if (adminOf.length === 0) throw new RegistrationError("NOT_BRANCH_ADMIN");
+      shopFilter = { in: adminOf };
+    }
 
-  const where: Prisma.StaffRegistrationRequestWhereInput = {
-    tenantId: actor.tenantId,
-    ...(shopFilter ? { shopId: shopFilter } : {}),
-    ...(q.status !== "all" ? { status: q.status.toUpperCase() as "PENDING" | "APPROVED" | "REJECTED" } : {}),
-  };
+    const where: Prisma.StaffRegistrationRequestWhereInput = {
+      tenantId: actor.tenantId,
+      ...(shopFilter ? { shopId: shopFilter } : {}),
+      ...(q.status !== "all" ? { status: q.status.toUpperCase() as "PENDING" | "APPROVED" | "REJECTED" } : {}),
+    };
 
-  const [total, rows] = await Promise.all([
-    prisma.staffRegistrationRequest.count({ where }),
-    prisma.staffRegistrationRequest.findMany({
-      where,
-      orderBy: [{ submittedAt: "asc" }, { id: "asc" }],
-      skip: (q.page - 1) * q.page_size,
-      take: q.page_size,
-    }),
-  ]);
+    const [total, rows] = await Promise.all([
+      prisma.staffRegistrationRequest.count({ where }),
+      prisma.staffRegistrationRequest.findMany({
+        where,
+        orderBy: [{ submittedAt: "asc" }, { id: "asc" }],
+        skip: (q.page - 1) * q.page_size,
+        take: q.page_size,
+      }),
+    ]);
 
-  const [users, shops] = await Promise.all([
-    prisma.user.findMany({
-      where: { id: { in: rows.map((r) => r.userId) } },
-      select: { id: true, fullName: true, email: true, phone: true },
-    }),
-    prisma.shop.findMany({ where: { id: { in: rows.map((r) => r.shopId) } }, select: { id: true, name: true } }),
-  ]);
-  const userById = new Map(users.map((u) => [u.id, u]));
-  const shopById = new Map(shops.map((s) => [s.id, s]));
+    const [users, shops] = await Promise.all([
+      prisma.user.findMany({
+        where: { id: { in: rows.map((r) => r.userId) } },
+        select: { id: true, fullName: true, email: true, phone: true },
+      }),
+      prisma.shop.findMany({ where: { id: { in: rows.map((r) => r.shopId) } }, select: { id: true, name: true } }),
+    ]);
+    const userById = new Map(users.map((u) => [u.id, u]));
+    const shopById = new Map(shops.map((s) => [s.id, s]));
 
-  return {
-    items: rows.map((r) => {
-      const u = userById.get(r.userId);
-      return {
-        request_id: r.id,
-        user: { id: r.userId, full_name: u?.fullName ?? null, email: u?.email ?? null, phone: u?.phone ?? null },
-        branch: shopById.get(r.shopId) ?? { id: r.shopId, name: null },
-        role: lower(r.role),
-        job_title: r.jobTitle,
-        employee_id: r.employeeId,
-        approver_id: r.approverId,
-        note_to_admin: r.noteToAdmin,
-        preferred_language: r.preferredLanguage,
-        pos_enabled: r.posEnabled,
-        status: lower(r.status),
-        submitted_at: r.submittedAt.toISOString(),
-        reviewed_at: r.reviewedAt?.toISOString() ?? null,
-        reject_reason: r.rejectReason,
-      };
-    }),
-    total,
-    page: q.page,
-    page_size: q.page_size,
-  };
+    return {
+      items: rows.map((r) => {
+        const u = userById.get(r.userId);
+        return {
+          request_id: r.id,
+          user: { id: r.userId, full_name: u?.fullName ?? null, email: u?.email ?? null, phone: u?.phone ?? null },
+          branch: shopById.get(r.shopId) ?? { id: r.shopId, name: null },
+          role: lower(r.role),
+          job_title: r.jobTitle,
+          employee_id: r.employeeId,
+          approver_id: r.approverId,
+          note_to_admin: r.noteToAdmin,
+          preferred_language: r.preferredLanguage,
+          pos_enabled: r.posEnabled,
+          status: lower(r.status),
+          submitted_at: r.submittedAt.toISOString(),
+          reviewed_at: r.reviewedAt?.toISOString() ?? null,
+          reject_reason: r.rejectReason,
+        };
+      }),
+      total,
+      page: q.page,
+      page_size: q.page_size,
+    };
+  });
 }
 
 // ── Approve ───────────────────────────────────────────────────────────────
@@ -158,7 +160,7 @@ export async function approveRegistration(actorId: string, requestId: string, ro
   await precheckRequestForAdmin(actorId, requestId);
   const now = new Date();
 
-  const { applicant, request, role } = await prisma.$transaction(async (tx) => {
+  const { applicant, request, role } = await runAsSystem(() => prisma.$transaction(async (tx) => {
     const { actor, request } = await lockRequestForAdmin(tx, actorId, requestId);
     const role: UserRole = roleKey ?? request.role;
 
@@ -200,7 +202,7 @@ export async function approveRegistration(actorId: string, requestId: string, ro
       },
     });
     return { applicant: user, request, role };
-  });
+  }));
 
   notifyApplicant(applicant, { approved: true, role, shopId: request.shopId });
   return { user_id: applicant.id, role: lower(role), branch_id: request.shopId };
@@ -212,7 +214,7 @@ export async function rejectRegistration(actorId: string, requestId: string, rea
   await precheckRequestForAdmin(actorId, requestId);
   const now = new Date();
 
-  const { applicant, request } = await prisma.$transaction(async (tx) => {
+  const { applicant, request } = await runAsSystem(() => prisma.$transaction(async (tx) => {
     const { actor, request } = await lockRequestForAdmin(tx, actorId, requestId);
 
     const user = await moveApplicant(tx, request.userId, { status: "REJECTED", isActive: false });
@@ -233,7 +235,7 @@ export async function rejectRegistration(actorId: string, requestId: string, rea
       },
     });
     return { applicant: user, request };
-  });
+  }));
 
   notifyApplicant(applicant, { approved: false, reason, shopId: request.shopId });
   return {

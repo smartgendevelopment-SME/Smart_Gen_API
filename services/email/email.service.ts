@@ -3,6 +3,24 @@ import { runAsSystem } from "@/db/rlsContext";
 import { transporter } from "@/config/email.config";
 import { logger } from "@/config/logger.config";
 import { env } from "@/config/env";
+import {
+  isTextLkConfigured,
+  sendAdminNewRequestSms,
+  sendPasswordChangedSms,
+  sendPasswordResetSms,
+  sendRegistrationResultSms,
+} from "@/services/sms/textlk.service";
+
+async function lookupUserPhone(userId: string): Promise<string | null> {
+  try {
+    const user = await runAsSystem(() =>
+      prisma.user.findUnique({ where: { id: userId }, select: { phone: true } }),
+    );
+    return user?.phone ?? null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * BE-09: EmailLog is service-role only (no RLS access for app users), so log writes run as system.
@@ -137,6 +155,20 @@ export const sendPasswordResetEmail = async (
   resetUrl: string,
   opts: { name: string; language: string; expiresInMinutes: number },
 ) => {
+  if (isTextLkConfigured()) {
+    const phone = await lookupUserPhone(userId);
+    const sms = await sendPasswordResetSms(phone, {
+      name: opts.name,
+      resetUrl,
+      expiresInMinutes: opts.expiresInMinutes,
+    });
+    if (sms.sent) {
+      await logEmail({ userId, type: "RESET_PASSWORD_SMS", email: sms.recipient ?? email, status: "SENT", attempts: 1 });
+      return;
+    }
+    logger.warn({ userId, reason: sms.reason }, "[PasswordReset] SMS not sent, falling back to email");
+  }
+
   await deliver(
     {
       to: email,
@@ -156,6 +188,15 @@ export const sendPasswordResetEmail = async (
 
 /** BE-04 PASSWORD_CHANGED email: confirms the reset and warns if it wasn't the user. */
 export const sendPasswordChangedEmail = async (userId: string, email: string, name: string) => {
+  if (isTextLkConfigured()) {
+    const phone = await lookupUserPhone(userId);
+    const sms = await sendPasswordChangedSms(phone, { name });
+    if (sms.sent) {
+      await logEmail({ userId, type: "PASSWORD_CHANGED_SMS", email: sms.recipient ?? email, status: "SENT", attempts: 1 });
+      return;
+    }
+  }
+
   await deliver(
     {
       to: email,
@@ -237,6 +278,19 @@ export const sendAdminNewRequestEmail = async (
   admin: { id: string; email: string; name: string },
   details: { requesterName: string; requesterEmail: string; role: string; branchName: string; note: string | null },
 ) => {
+  if (isTextLkConfigured()) {
+    const phone = await lookupUserPhone(admin.id);
+    const sms = await sendAdminNewRequestSms(phone, {
+      requesterName: details.requesterName,
+      role: details.role,
+      branchName: details.branchName,
+    });
+    if (sms.sent) {
+      await logEmail({ userId: admin.id, type: "ADMIN_NEW_REQUEST_SMS", email: sms.recipient ?? admin.email, status: "SENT", attempts: 1 });
+      return;
+    }
+  }
+
   await deliver(
     {
       to: admin.email,
@@ -259,6 +313,21 @@ export const sendRegistrationResultEmail = async (
   user: { id: string; email: string; name: string },
   result: { approved: true; role: string; branchName: string } | { approved: false; reason: string; branchName: string },
 ) => {
+  if (isTextLkConfigured()) {
+    const phone = await lookupUserPhone(user.id);
+    const sms = await sendRegistrationResultSms(phone, { name: user.name, ...result });
+    if (sms.sent) {
+      await logEmail({
+        userId: user.id,
+        type: result.approved ? "REQUEST_APPROVED_SMS" : "REQUEST_REJECTED_SMS",
+        email: sms.recipient ?? user.email,
+        status: "SENT",
+        attempts: 1,
+      });
+      return;
+    }
+  }
+
   const branch = `<strong>${escapeHtml(result.branchName)}</strong>`;
   const body = result.approved
     ? `<p>Your request was approved. You can now sign in to ${branch} as <strong>${escapeHtml(result.role)}</strong>.</p>

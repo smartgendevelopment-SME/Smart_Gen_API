@@ -2,12 +2,16 @@ import { resetIpRateLimiter, signInIpRateLimiter } from "@/middlewares/rateLimit
 import { authenticate } from "@/middlewares/auth.middleware";
 import { requireAllowedOriginForCookie } from "@/middlewares/originCheck.middleware";
 import { createInitialAdmin, signIn, validateReset, resetPasswordV2, login, logout, me, refresh, forgotPassword, resetPassword, updateMe, REFRESH_COOKIE } from "@/controllers/auth.controller";
+import { publicRegister, publicResendVerification, publicVerifyEmail } from "@/controllers/publicRegister.controller";
 import { Router } from "express";
 
 const router = Router();
 const cookieOrigin = requireAllowedOriginForCookie(REFRESH_COOKIE);
 
 router.post("/sign-in", signInIpRateLimiter, signIn);
+router.post("/register", publicRegister);
+router.post("/verify-email", publicVerifyEmail);
+router.post("/resend-verification", publicResendVerification);
 // Legacy: same checks as /sign-in (lockout, account state, audit, IP limit), old response shape.
 router.post("/login", signInIpRateLimiter, login);
 router.post("/refresh", cookieOrigin, refresh);

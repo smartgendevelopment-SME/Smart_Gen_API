@@ -1,12 +1,14 @@
 import crypto from "crypto";
 import bcrypt from "bcrypt";
 import { prisma } from "@/db/prisma";
+import { runAsSystem } from "@/db/rlsContext";
 import { env } from "@/config/env";
 import { logger } from "@/config/logger.config";
 import { hashEmail } from "@/services/auth/loginAttempt.service";
 import { normaliseEmail } from "@/services/auth/signIn.service";
 import { logAuthEvent } from "@/services/auth/authAudit.service";
 import { sendPasswordChangedEmail, sendPasswordResetEmail } from "@/services/email/email.service";
+import { formatSriLankaPhone, isTextLkConfigured, sendPasswordResetSms } from "@/services/sms/textlk.service";
 import { checkPasswordPolicy } from "@/utils/passwordPolicy";
 import { applyNewPassword, PASSWORD_BCRYPT_ROUNDS, PasswordReusedError } from "@/services/auth/passwordChange.service";
 
@@ -25,6 +27,12 @@ export function isResettableAccount(user: { status: string; isActive: boolean })
   return (RESETTABLE_STATUSES as readonly string[]).includes(user.status) && !(user.status === "APPROVED" && !user.isActive);
 }
 const RESETTABLE_ACCOUNT_SQL = `u.status::text IN (${RESETTABLE_STATUSES.map((s) => `'${s}'`).join(", ")}) AND NOT (u.status = 'APPROVED' AND u."isActive" = false)`;
+
+export class AccountNotFoundError extends Error {
+  constructor(message = "No account found with that email or mobile number.") {
+    super(message);
+  }
+}
 
 export class ResetRateLimitError extends Error {
   constructor(
@@ -47,13 +55,52 @@ const NOW_UTC = `(now() AT TIME ZONE 'UTC')`;
  * The account lookup, token and email happen afterwards in the background.
  */
 export async function requestPasswordReset(
-  rawEmail: string,
+  rawIdentifier: string,
   ctx: { ip: string; ipKey?: string; userAgent?: string },
 ): Promise<void> {
-  const email = normaliseEmail(rawEmail);
+  const trimmed = rawIdentifier.trim();
+  const isPhone = !trimmed.includes("@") && Boolean(formatSriLankaPhone(trimmed));
+  const normalizedPhone = isPhone ? formatSriLankaPhone(trimmed) : null;
+  const identifierKey = normalizedPhone ?? normaliseEmail(trimmed);
   // Limits count by ipKey (IPv6 grouped by /56); audit rows keep the real ip (PR #7 review).
   const ipKey = ctx.ipKey ?? ctx.ip;
-  const emailHash = hashEmail(email);
+  const emailHash = hashEmail(identifierKey);
+
+  // Check synchronously whether an account exists for the entered email or mobile number
+  const existingUser = await runAsSystem(async () => {
+    if (normalizedPhone) {
+      const last9 = normalizedPhone.slice(-9);
+      const candidates = await prisma.user.findMany({
+        where: { phone: { not: null } },
+        select: { id: true, email: true, phone: true, fullName: true, tenantId: true, status: true, isActive: true },
+      });
+      return (
+        candidates.find((c) => {
+          const digits = (c.phone ?? "").replace(/\D/g, "");
+          return digits.endsWith(last9);
+        }) ?? null
+      );
+    }
+    return prisma.user.findUnique({
+      where: { email: identifierKey },
+      select: { id: true, email: true, phone: true, fullName: true, tenantId: true, status: true, isActive: true },
+    });
+  });
+
+  if (!existingUser) {
+    await logAuthEvent({
+      event: "PASSWORD_RESET_REQUESTED",
+      emailHash,
+      ip: ctx.ip,
+      userAgent: ctx.userAgent,
+      reason: normalizedPhone ? "unknown_phone" : "unknown_email",
+    });
+    throw new AccountNotFoundError(
+      normalizedPhone
+        ? "No account found with that mobile number."
+        : "No account found with that email address.",
+    );
+  }
 
   await prisma.$transaction(async (tx) => {
     // Serialise requests per IP and per email, so parallel requests can't all pass the cooldown or
@@ -114,23 +161,44 @@ export async function requestPasswordReset(
     throw err;
   });
 
-  // Not awaited: the response must not wait for (or depend on) the account lookup or the email.
+  // Not awaited: the response must not wait for (or depend on) the account lookup or the email/SMS.
   setImmediate(() => {
-    issueResetToken(email, emailHash, ctx).catch((e) =>
+    issueResetToken(identifierKey, normalizedPhone, emailHash, ctx).catch((e) =>
       logger.error({ err: e?.message }, "[PasswordReset] background processing failed"),
     );
   });
 }
 
-async function issueResetToken(email: string, emailHash: string, ctx: { ip: string; ipKey?: string; userAgent?: string }) {
+async function issueResetToken(
+  identifierKey: string,
+  normalizedPhone: string | null,
+  emailHash: string,
+  ctx: { ip: string; ipKey?: string; userAgent?: string },
+) {
   const audit = { event: "PASSWORD_RESET_REQUESTED" as const, emailHash, ip: ctx.ip, userAgent: ctx.userAgent };
 
-  const user = await prisma.user.findUnique({
-    where: { email },
-    select: { id: true, email: true, fullName: true, tenantId: true, status: true, isActive: true },
+  const user = await runAsSystem(async () => {
+    if (normalizedPhone) {
+      const last9 = normalizedPhone.slice(-9);
+      const candidates = await prisma.user.findMany({
+        where: { phone: { not: null } },
+        select: { id: true, email: true, phone: true, fullName: true, tenantId: true, status: true, isActive: true },
+      });
+      return (
+        candidates.find((c) => {
+          const digits = (c.phone ?? "").replace(/\D/g, "");
+          return digits.endsWith(last9);
+        }) ?? null
+      );
+    }
+    return prisma.user.findUnique({
+      where: { email: identifierKey },
+      select: { id: true, email: true, phone: true, fullName: true, tenantId: true, status: true, isActive: true },
+    });
   });
-  if (!user || !user.email) {
-    await logAuthEvent({ ...audit, reason: "unknown_email" });
+
+  if (!user) {
+    await logAuthEvent({ ...audit, reason: normalizedPhone ? "unknown_phone" : "unknown_email" });
     return;
   }
   if (!isResettableAccount(user)) {
@@ -141,38 +209,56 @@ async function issueResetToken(email: string, emailHash: string, ctx: { ip: stri
 
   const token = crypto.randomBytes(32).toString("base64url");
 
-  await prisma.$transaction(async (tx) => {
-    // A new request makes every older, unused link stop working.
-    await tx.$executeRawUnsafe(
-      `UPDATE "PasswordResetToken" SET "usedAt" = ${NOW_UTC} WHERE "userId" = $1 AND "usedAt" IS NULL`,
-      user.id,
-    );
-    // Expiry comes from the database clock, the same clock that checks it (PR #6 review: no app/DB skew).
-    await tx.$executeRawUnsafe(
-      `INSERT INTO "PasswordResetToken" (id, "userId", "tokenHash", "expiresAt", "createdAt")
-       VALUES ($1, $2, $3, ${NOW_UTC} + ($4::int * interval '1 minute'), ${NOW_UTC})`,
-      crypto.randomUUID(),
-      user.id,
-      hashResetToken(token),
-      RESET_TOKEN_TTL_MINUTES,
-    );
-  });
+  await runAsSystem(() =>
+    prisma.$transaction(async (tx) => {
+      // A new request makes every older, unused link stop working.
+      await tx.$executeRawUnsafe(
+        `UPDATE "PasswordResetToken" SET "usedAt" = ${NOW_UTC} WHERE "userId" = $1 AND "usedAt" IS NULL`,
+        user.id,
+      );
+      // Expiry comes from the database clock, the same clock that checks it (PR #6 review: no app/DB skew).
+      await tx.$executeRawUnsafe(
+        `INSERT INTO "PasswordResetToken" (id, "userId", "tokenHash", "expiresAt", "createdAt")
+         VALUES ($1, $2, $3, ${NOW_UTC} + ($4::int * interval '1 minute'), ${NOW_UTC})`,
+        crypto.randomUUID(),
+        user.id,
+        hashResetToken(token),
+        RESET_TOKEN_TTL_MINUTES,
+      );
+    }),
+  );
 
   // The token is never written to the audit log.
-  await logAuthEvent({ ...audit, userId: user.id, tenantId: user.tenantId, reason: "email_queued" });
+  await logAuthEvent({ ...audit, userId: user.id, tenantId: user.tenantId, reason: normalizedPhone ? "sms_queued" : "email_queued" });
 
-  const latestRequest = await prisma.staffRegistrationRequest.findUnique({
-    where: { userId: user.id },
-    select: { preferredLanguage: true },
-  });
+  const latestRequest = await runAsSystem(() =>
+    prisma.staffRegistrationRequest.findUnique({
+      where: { userId: user.id },
+      select: { preferredLanguage: true },
+    }),
+  );
 
-  // FRONTEND_URL is validated at startup (config/env.ts), like every other emailed link.
-  const resetUrl = `${env.FRONTEND_URL}/auth/reset-password?token=${encodeURIComponent(token)}`;
-  await sendPasswordResetEmail(user.id, user.email, resetUrl, {
-    name: user.fullName,
-    language: latestRequest?.preferredLanguage ?? "en",
-    expiresInMinutes: RESET_TOKEN_TTL_MINUTES,
-  }).catch((e) => logger.warn({ err: e?.message, userId: user.id }, "[PasswordReset] email failed"));
+  // FRONTEND_URL is validated at startup (config/env.ts), like every other emailed/SMS link.
+  const resetUrl = `${env.FRONTEND_URL}/reset-password?token=${encodeURIComponent(token)}`;
+  const targetPhone = normalizedPhone ?? user.phone;
+
+  if (isTextLkConfigured() && targetPhone) {
+    const sms = await sendPasswordResetSms(targetPhone, {
+      name: user.fullName,
+      resetUrl,
+      expiresInMinutes: RESET_TOKEN_TTL_MINUTES,
+    });
+    if (sms.sent) return;
+    logger.warn({ userId: user.id, reason: sms.reason }, "[PasswordReset] SMS failed, trying email fallback");
+  }
+
+  if (user.email) {
+    await sendPasswordResetEmail(user.id, user.email, resetUrl, {
+      name: user.fullName,
+      language: latestRequest?.preferredLanguage ?? "en",
+      expiresInMinutes: RESET_TOKEN_TTL_MINUTES,
+    }).catch((e) => logger.warn({ err: e?.message, userId: user.id }, "[PasswordReset] email failed"));
+  }
 }
 
 /** Request rows are needed for 24 hours (limits); kept 30 days for investigating abuse, then deleted. */

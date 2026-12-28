@@ -5,6 +5,7 @@ import { signIn as signInUser } from "@/services/auth/signIn.service";
 import { AuthError } from "@/utils/authErrors";
 import { logger } from "@/config/logger.config";
 import {
+  AccountNotFoundError,
   requestPasswordReset,
   resetPassword as resetPasswordWithToken,
   ResetError,
@@ -197,22 +198,38 @@ export const createInitialAdmin = async (req: Request, res: Response) => {
   }
 };
 
-/** POST /v1/auth/forgot-password (BE-03). Same response for known and unknown emails. */
+/** POST /v1/auth/forgot-password (BE-03). Accepts email or mobile number. Same response for known and unknown accounts. */
 export const forgotPassword = async (req: Request, res: Response) => {
-  const email = (req.body as { email?: unknown })?.email;
-  if (typeof email !== "string" || !email.trim() || email.length > 320) {
+  const body = (req.body ?? {}) as { email?: unknown; phone?: unknown; identifier?: unknown };
+  const rawInput =
+    typeof body.phone === "string" && body.phone.trim()
+      ? body.phone.trim()
+      : typeof body.email === "string" && body.email.trim()
+        ? body.email.trim()
+        : typeof body.identifier === "string" && body.identifier.trim()
+          ? body.identifier.trim()
+          : "";
+
+  if (!rawInput || rawInput.length > 320) {
     // 422 like every other validation error (PR #5 review).
-    return res.status(422).json({ success: false, code: "VALIDATION_ERROR", message: "email is required" });
+    return res.status(422).json({ success: false, code: "VALIDATION_ERROR", message: "Email or mobile number is required" });
   }
 
   try {
-    await requestPasswordReset(email, requestCtx(req));
+    await requestPasswordReset(rawInput, requestCtx(req));
     return res.status(200).json({
       success: true,
-      message: "If an account exists for that email, we've sent a link to reset your password.",
+      message: "If an account exists for those details, we've sent a reset link via SMS/email.",
       cooldown_seconds: RESET_COOLDOWN_SECONDS,
     });
   } catch (error: any) {
+    if (error instanceof AccountNotFoundError) {
+      return res.status(404).json({
+        success: false,
+        code: "ACCOUNT_NOT_FOUND",
+        message: error.message,
+      });
+    }
     if (error instanceof ResetRateLimitError) {
       res.set("Retry-After", String(error.retryAfterSeconds));
       return res.status(429).json({

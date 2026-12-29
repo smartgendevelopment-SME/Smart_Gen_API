@@ -74,7 +74,16 @@ async function resolveShopFilter(tenantId: string, branch?: string) {
 
 // ───────────────────────── 1. SALES ─────────────────────────
 
+const SALES_CACHE_TTL_MS = 30_000;
+const salesCache = new Map<string, { expiresAt: number; data: any }>();
+
 export async function getSalesScreenData(auth: ScreenAuthContext, opts: { branch?: string } = {}) {
+  const cacheKey = `${auth.tenant_id}:${opts.branch || "All branches"}`;
+  const cached = salesCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
   return runAsSystem(async () => {
     const { shops, shopById, shopWhere } = await resolveShopFilter(auth.tenant_id, opts.branch);
     const [parts, payments] = await Promise.all([
@@ -82,12 +91,27 @@ export async function getSalesScreenData(auth: ScreenAuthContext, opts: { branch
         where: { tenantId: auth.tenant_id, isActive: true, ...shopWhere },
         orderBy: { partName: "asc" },
         take: 100,
+        select: {
+          id: true,
+          partName: true,
+          partNumber: true,
+          category: true,
+          sellingPrice: true,
+          quantityInStock: true,
+          shopId: true,
+        },
       }),
       prisma.payment.findMany({
         where: { tenantId: auth.tenant_id, ...shopWhere },
         orderBy: { paymentDate: "desc" },
         take: 50,
-        include: {
+        select: {
+          id: true,
+          transactionReference: true,
+          paymentMethod: true,
+          status: true,
+          amount: true,
+          paymentDate: true,
           customer: { select: { name: true, phone: true } },
           shop: { select: { name: true } },
         },
@@ -110,7 +134,7 @@ export async function getSalesScreenData(auth: ScreenAuthContext, opts: { branch
       .reduce((sum, p) => sum + Number(p.amount || 0), 0);
     const pendingCount = payments.filter((p) => p.status === "PENDING").length;
 
-    return {
+    const payload = {
       branches: ["All branches", ...shops.map((s) => s.name)],
       products,
       summary: {
@@ -129,6 +153,9 @@ export async function getSalesScreenData(auth: ScreenAuthContext, opts: { branch
         date: p.paymentDate.toISOString(),
       })),
     };
+
+    salesCache.set(cacheKey, { expiresAt: Date.now() + SALES_CACHE_TTL_MS, data: payload });
+    return payload;
   });
 }
 

@@ -15,18 +15,10 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
 
   let claims;
   try {
-    const claims = verifyAccessToken(token);
+    claims = verifyAccessToken(token);
     if (!claims.tenantId) {
       return res.status(401).json({ success: false, message: "Invalid or expired token" });
     }
-    (req as AuthRequest).user = {
-      id: claims.sub,
-      email: claims.email,
-      role: claims.role,
-      tenantId: claims.tenantId,
-      shopId: claims.shopId,
-    };
-    return next();
   } catch (error) {
     return res.status(401).json({ success: false, message: "Invalid or expired token" });
   }

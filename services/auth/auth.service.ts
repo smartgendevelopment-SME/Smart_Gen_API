@@ -192,7 +192,7 @@ export async function refreshSession(refreshToken: string) {
           accessExpiresInSeconds: SIGN_IN_ACCESS_TTL_SECONDS,
           extraAccessClaims: {
             app_role: user.role,
-            branch_ids: (await getUserBranches({ role: user.role, tenantId, shopId: user.shopId })).map((b) => b.id),
+            branch_ids: (await getUserBranches({ ...user, tenantId })).map((b) => b.id),
           },
         }
       : {},
@@ -323,7 +323,7 @@ export async function createInitialAdminUser(email: string, password: string, te
 export async function updateCurrentUser(
   userId: string,
   data: { fullName?: string; password?: string; currentPassword?: string },
-): Promise<{ user: { id: string; email: string | null; fullName: string; role: string; tenantId: string; shopId: string | null }; sessionsRevoked: boolean }> {
+): Promise<{ user: { id: string; email: string | null; fullName: string; role: string; tenantId: string | null; shopId: string | null }; sessionsRevoked: boolean }> {
   let newHash: string | null = null;
   if (data.password !== undefined) {
     if (typeof data.password !== "string" || !data.password) throw { status: 422, code: "VALIDATION_ERROR", message: "password must be a non-empty string" };

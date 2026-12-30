@@ -21,7 +21,8 @@ export const REMEMBER_ME_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 // as a wrong password (no timing leak of account existence). Cost 12 matches BCRYPT_ROUNDS.
 const DUMMY_PASSWORD_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString("hex"), 12);
 
-export type SignInContext = { ip: string; userAgent?: string };
+/** ip: stored in audit rows. ipKey: rate-limit / lockout key (IPv6 grouped by /56); defaults to ip. */
+export type SignInContext = { ip: string; ipKey?: string; userAgent?: string };
 
 export type SignInResult = {
   session: { access_token: string; expires_at: number };
@@ -43,10 +44,11 @@ export async function signIn(
   const email = normaliseEmail(input.email);
   const emailHash = hashEmail(email);
   const audit = { emailHash, ip: ctx.ip, userAgent: ctx.userAgent };
+  const ipKey = ctx.ipKey ?? ctx.ip;
 
   // 1. Lockout: reserve this attempt atomically and refuse before looking at the password at all.
   //    Counting before the password check means parallel requests get at most 5 guesses.
-  const slot = await reserveAttempt(emailHash, ctx.ip);
+  const slot = await reserveAttempt(emailHash, ipKey);
   if (!slot.allowed) {
     await logAuthEvent({ ...audit, event: "LOGIN_LOCKED", reason: "attempt_while_locked" });
     throw new AuthError("TOO_MANY_ATTEMPTS", { retry_after_seconds: slot.retryAfterSeconds });
@@ -74,7 +76,7 @@ export async function signIn(
   const passwordOk = await bcrypt.compare(input.password, user?.password ?? DUMMY_PASSWORD_HASH);
 
   if (!user || !passwordOk) {
-    const { lockedNow, lockSeconds } = await recordFailedAttempt(emailHash, ctx.ip);
+    const { lockedNow, lockSeconds } = await recordFailedAttempt(emailHash, ipKey);
     await logAuthEvent({
       ...audit,
       event: "LOGIN_FAILED",
@@ -97,7 +99,7 @@ export async function signIn(
   // 3. Account state. Only revealed to someone who knows the password.
   const blocked = accountBlockReason(user);
   if (blocked) {
-    await releaseAttempt(emailHash, ctx.ip);
+    await releaseAttempt(emailHash, ipKey);
     await logAuthEvent({ ...audit, event: "LOGIN_FAILED", userId: user.id, tenantId: user.tenantId, reason: blocked });
     // Users still in the registration flow get a token that only works on /register/* (BE-07).
     if (REGISTRATION_FLOW_CODES.includes(blocked)) {
@@ -110,7 +112,7 @@ export async function signIn(
   }
 
   // 4. Success.
-  await clearFailedAttempts(emailHash, ctx.ip);
+  await clearFailedAttempts(emailHash, ipKey);
 
   const branches = await getUserBranches(user);
   const sessionTtl = input.rememberMe ? REMEMBER_ME_SESSION_TTL_MS : SESSION_TTL_MS;

@@ -16,6 +16,7 @@ import {
   validateShopIdSchema,
 } from "@/validators/staff/staff.validator";
 import { Request, Response } from "express";
+import { PasswordPolicyError, PasswordReusedError } from "@/services/auth/passwordChange.service";
 
 export const validateShopId = async (req: Request, res: Response) => {
   const parsed = validateShopIdSchema.safeParse(req.body);
@@ -144,6 +145,9 @@ export const addStaff = async (req: AuthRequest, res: Response) => {
     });
   } catch (error: any) {
     logger.error(`[addStaff] -> ${error?.message ?? error}`);
+    if (error instanceof PasswordPolicyError || error instanceof PasswordReusedError) {
+      return res.status(error.status).json({ error: error.message, ...error.toJSON() });
+    }
     const status = typeof error?.status === "number" ? error.status : 500;
     const safeStatus = status >= 400 && status < 600 ? status : 500;
 
@@ -196,6 +200,9 @@ export const updateStaff = async (req: AuthRequest, res: Response) => {
     return res.status(200).json({ message: "Staff member updated successfully" });
   } catch (error: any) {
     logger.error(`[updateStaff] -> ${error?.message ?? error}`);
+    if (error instanceof PasswordPolicyError || error instanceof PasswordReusedError) {
+      return res.status(error.status).json({ error: error.message, ...error.toJSON() });
+    }
     if (error?.code === "NOT_FOUND") {
       return res.status(404).json({ error: "Staff member not found" });
     }

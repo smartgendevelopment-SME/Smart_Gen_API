@@ -39,10 +39,13 @@ CREATE UNIQUE INDEX "user_branch_roles_user_id_shop_id_key" ON "user_branch_role
 
 
 -- Backfill: the first ADMIN of each company (the owner who registered the shop) is the super admin.
+-- Only an approved, active admin can become the owner (PR #4 review): a disabled first admin is
+-- skipped and the next one by creation date is used.
 UPDATE "User" u SET "isSuperAdmin" = true
 FROM (
   SELECT DISTINCT ON ("tenantId") id FROM "User"
-  WHERE role = 'ADMIN' ORDER BY "tenantId", "createdAt", id
+  WHERE role = 'ADMIN' AND status = 'APPROVED' AND "isActive" = true
+  ORDER BY "tenantId", "createdAt", id
 ) owner
 WHERE u.id = owner.id;
 

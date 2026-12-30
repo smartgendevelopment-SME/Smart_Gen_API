@@ -198,7 +198,7 @@ async function submitNewRequest(
 
   setImmediate(() => {
     notifyBranchAdmins({
-      tenantId: user.tenantId,
+      tenantId: input.company_id,
       approverId: input.approver,
       requesterName: user.fullName,
       requesterEmail: user.email ?? "",

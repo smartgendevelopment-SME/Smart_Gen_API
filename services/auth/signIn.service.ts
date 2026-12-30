@@ -112,12 +112,17 @@ export async function signIn(
   }
 
   // 4. Success.
+  if (!user.tenantId) {
+    await releaseAttempt(emailHash, ipKey);
+    throw new AuthError("ACCOUNT_DISABLED");
+  }
+  const tenantId = user.tenantId;
   await clearFailedAttempts(emailHash, ipKey);
 
-  const branches = await getUserBranches(user);
+  const branches = await getUserBranches({ ...user, tenantId });
   const sessionTtl = input.rememberMe ? REMEMBER_ME_SESSION_TTL_MS : SESSION_TTL_MS;
   const tokens = await createTokensForUser(
-    { id: user.id, email, role: user.role, tenantId: user.tenantId, shopId: user.shopId },
+    { id: user.id, email, role: user.role, tenantId, shopId: user.shopId },
     {
       absoluteExpiresAt: new Date(Date.now() + sessionTtl),
       accessExpiresInSeconds: SIGN_IN_ACCESS_TTL_SECONDS,
@@ -154,6 +159,7 @@ function accountBlockReason(user: {
   isEmailVerified: boolean;
   _count: { emailVerificationTokens: number };
 }): AuthErrorCode | null {
+  if (user.status === "UNVERIFIED") return "EMAIL_NOT_VERIFIED";
   if (user.status === "REGISTERED") return "REGISTRATION_INCOMPLETE";
   if (user.status === "PENDING") return "ACCOUNT_PENDING";
   if (user.status === "REJECTED") return "ACCOUNT_REJECTED";

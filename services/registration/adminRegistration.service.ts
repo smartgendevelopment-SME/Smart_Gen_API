@@ -26,8 +26,10 @@ async function loadActor(actorId: string, db?: Prisma.TransactionClient): Promis
   const actor = db
     ? await db.user.findUnique({ where: { id: actorId }, select })
     : await runAsSystem(() => prisma.user.findUnique({ where: { id: actorId }, select }));
-  if (!actor || actor.status !== "APPROVED" || !actor.isActive) throw new RegistrationError("NOT_BRANCH_ADMIN");
-  return actor;
+  if (!actor || !actor.tenantId || actor.status !== "APPROVED" || !actor.isActive) {
+    throw new RegistrationError("NOT_BRANCH_ADMIN");
+  }
+  return { ...actor, tenantId: actor.tenantId };
 }
 
 /**

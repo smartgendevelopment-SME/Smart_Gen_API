@@ -2,6 +2,7 @@ import { Router } from "express";
 import { apiRateLimiter } from "@/middlewares/rateLimit.middleware";
 import { authenticate } from "@/middlewares/auth.middleware";
 import authRouter from "@/routes/auth.routes";
+import registerRouter from "@/routes/register.routes";
 import usersRouter from "@/routes/users.routes";
 import shopsRouter from "@/routes/shops.routes";
 import repairsRouter from "@/routes/repairs.routes";
@@ -25,7 +26,6 @@ import {
   sendVerification as sendShopVerification,
 } from "@/controllers/shop.controller";
 import taskRouter from "@/routes/task.routes";
-import registerRouter from "@/routes/register.routes";
 import adminRegistrationsRouter from "@/routes/adminRegistrations.routes";
 
 const router = Router();
@@ -38,7 +38,7 @@ router.get("/health", (_req, res) => {
 
 // Public routes
 router.use("/v1/auth", authRouter);
-router.use("/v1/register", registerRouter); // registration token, not access token
+router.use("/v1/register", registerRouter); // BE-05 public routes + BE-07 registration-token routes
 router.get("/v1/users/verify-email", verifyEmail);
 router.use("/v1/onboarding", onboardingRouter);
 // Must come before /v1/admin: that router is public, this one requires a branch admin.

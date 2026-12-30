@@ -127,6 +127,29 @@ function printDevLink(label: string, to: string, url: string) {
 
 // ───────────────────────── Emails ─────────────────────────
 
+/** BE-05: 6-digit OTP email verification code. */
+export const sendVerificationCodeEmail = async (userId: string, email: string, code: string) => {
+  if (process.env.NODE_ENV === "development") {
+    console.log(`\n[DEV] Email verification code\nTo: ${email}\nCode: ${code}\n`);
+  }
+
+  await deliver(
+    {
+      to: email,
+      subject: "Your verification code - SRM",
+      html: layout(`
+        ${heading("Verify your email address")}
+        <p>Use the 6-digit verification code below to confirm your email address. This code expires in 10 minutes.</p>
+        <div style="margin: 32px 0; text-align: center;">
+          <span style="display: inline-block; font-size: 32px; font-weight: 700; letter-spacing: 8px; color: #111827; background: #F3F4F6; padding: 16px 28px; border-radius: 8px;">${escapeHtml(code)}</span>
+        </div>
+        <p style="color: #6B7280; font-size: 14px;">If you did not create an account, you can safely ignore this email.</p>
+      `),
+    },
+    { userId, type: "VERIFY_EMAIL" },
+  );
+};
+
 export const sendVerificationEmail = async (userId: string, email: string, token: string) => {
   const url = `${process.env.APP_URL}/api/users/verify-email?token=${encodeURIComponent(token)}`;
   printDevLink("Email verification", email, url);

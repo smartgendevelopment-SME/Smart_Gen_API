@@ -16,6 +16,9 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
   let claims;
   try {
     claims = verifyAccessToken(token);
+    if (!claims.tenantId) {
+      return res.status(401).json({ success: false, message: "Invalid or expired token" });
+    }
   } catch (error) {
     return res.status(401).json({ success: false, message: "Invalid or expired token" });
   }

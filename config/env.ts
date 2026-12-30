@@ -119,4 +119,17 @@ export const env = {
   STRIPE_WEBHOOK_SECRET: getEnv("STRIPE_WEBHOOK_SECRET", {
     required: true,
   }),
+
+  // ── Text.lk SMS Gateway ──────────────────────────────
+  TEXTLK_API_TOKEN: getEnv("TEXTLK_API_TOKEN", {
+    defaultValue: "",
+  }),
+
+  TEXTLK_SENDER_ID: getEnv("TEXTLK_SENDER_ID", {
+    defaultValue: "TrincoHW",
+  }),
+
+  TEXTLK_API_URL: getEnv("TEXTLK_API_URL", {
+    defaultValue: "https://app.text.lk/api/v3/sms/send",
+  }),
 } as const;

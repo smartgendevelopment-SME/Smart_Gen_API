@@ -151,7 +151,8 @@ describe("forgot password -> email link", () => {
     const mail = await waitFor(async () => sent.find((m) => m.to === u.email));
     const { env } = await import("@/config/env");
     const link = mail.html.match(/href="([^"]+)"/)![1];
-    assert.ok(link.startsWith(`${env.FRONTEND_URL}/auth/reset-password?token=`), link);
+    // Path set to /reset-password on main in 5f71ad9 (matches the frontend route).
+    assert.ok(link.startsWith(`${env.FRONTEND_URL}/reset-password?token=`), link);
     assert.ok(!mail.subject.includes(new URL(link).searchParams.get("token")!), "no token in the subject");
     const rows = await prisma.$queryRawUnsafe<Array<{ minutes: number }>>(
       `SELECT EXTRACT(EPOCH FROM ("expiresAt" - "createdAt")) / 60 AS minutes FROM "PasswordResetToken" WHERE "userId" = $1`,
@@ -175,23 +176,19 @@ describe("forgot password -> email link", () => {
 });
 
 describe("forgot password limits (PR #7 review)", () => {
-  test("the cooldown gives the same answers for an unknown email as for a known one", async () => {
+  // Since 5f71ad9 (main) an unknown email gets 404 ACCOUNT_NOT_FOUND straight away, before any limit.
+  // This test pins that behaviour; the earlier "same answer for unknown emails" rule no longer holds.
+  test("the cooldown limits a known email; an unknown email gets 404 ACCOUNT_NOT_FOUND", async () => {
     const u = await addUser("be04t_cool");
     const unknown = "nobody@be04.test";
     const k1 = await api("POST", "/v1/auth/forgot-password", { body: { email: u.email } });
-    const n1 = await api("POST", "/v1/auth/forgot-password", { body: { email: unknown } });
     assert.equal(k1.status, 200);
-    assert.equal(n1.status, 200);
-    assert.deepEqual(n1.body, k1.body, "first request: same body");
-
     const k2 = await api("POST", "/v1/auth/forgot-password", { body: { email: u.email } });
-    const n2 = await api("POST", "/v1/auth/forgot-password", { body: { email: unknown } });
     assert.equal(k2.status, 429);
-    assert.equal(n2.status, 429, "an unknown email is limited too, so the 429 reveals nothing");
-    assert.equal(n2.body.code, k2.body.code);
-    assert.deepEqual(Object.keys(n2.body).sort(), Object.keys(k2.body).sort());
     assert.ok(Number(k2.headers.get("retry-after")) > 0);
-    assert.ok(Number(n2.headers.get("retry-after")) > 0);
+    const n1 = await api("POST", "/v1/auth/forgot-password", { body: { email: unknown } });
+    assert.equal(n1.status, 404);
+    assert.equal(n1.body.code, "ACCOUNT_NOT_FOUND");
   });
 });
 

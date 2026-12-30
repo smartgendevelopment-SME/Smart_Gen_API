@@ -7,6 +7,16 @@ migration folder). CI builds its database with `prisma migrate deploy` and check
 
 ---
 
+## 2026-12-30 · Index catch-up for main's schema changes (PRs #19-#21)
+
+Migration: `prisma/migrations/20261214140000_main_schema_index_catchup/migration.sql`
+
+| Table | Change | Rules |
+|---|---|---|
+| Appointment, AuditLog, Customer, CustomerNote, Device, EmailVerificationToken, Notification, PartsInventory, PasswordResetToken, Payment, PurchaseOrder, RefreshToken, RegistrationRequest, Repair, RepairNote, RepairPartsUsed, RepairTimelineEvent, Task, auth_audit_logs, idempotency_keys | single-column indexes replaced by composite ones (e.g. Repair (shopId, status), (shopId, createdAt)); duplicate indexes on unique columns dropped | Indexes only, no data change. These were added to schema.prisma on main without a migration, so `prisma migrate deploy` databases didn't have them. Uses IF EXISTS / IF NOT EXISTS, so it is safe on databases that already got them through db push. |
+
+---
+
 ## 2026-12-14 · BE-13 review fixes (PR #8)
 
 Migration: `prisma/migrations/20261214130000_admin_setup_review/migration.sql`

@@ -14,7 +14,8 @@
     "A role applies per branch: the user's role in user_branch_roles for that branch, or their User.role in their primary branch (User.shopId).",
     "The company super admin (User.isSuperAdmin) acts as ADMIN in every branch of their own company and never in another company.",
     "kind=branch: the row carries the branch id itself. kind=child: the row inherits the branch of its parent row. kind=custom: hand-written policies in the generator. kind=system: no access for app_user at all (service role only).",
-    "delete=NONE on a table with deleted_at means delete is soft only (UPDATE deleted_at)."
+    "delete=NONE on a table with deleted_at means delete is soft only (UPDATE deleted_at).",
+    "kind=company (BE-13): the row belongs to the whole company. A role group means: holds that role in at least one branch of the company. OWNER means the company super admin only."
   ],
   "tables": {
     "Customer":            { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "select": "STAFF", "insert": "STAFF",    "update": "STAFF",    "delete": "LEADS" },
@@ -37,6 +38,11 @@
     "Notification":        { "kind": "branch", "branch_column": "shopId", "tenant_column": "tenantId", "null_branch_is_tenant_wide": true, "select": "STAFF", "insert": "STAFF", "update": "STAFF", "delete": "LEADS" },
     "ShopSettings":        { "kind": "branch", "branch_column": "tenantId",                           "select": "STAFF", "insert": "LEADS",    "update": "LEADS",    "delete": "NONE" },
     "invitations":         { "kind": "branch", "branch_column": "shop_id", "tenant_column": "tenant_id", "select": "ADMIN", "insert": "ADMIN",  "update": "ADMIN",    "delete": "ADMIN" },
+    "user_departments":    { "kind": "branch", "branch_column": "branch_id",                          "select": "STAFF", "insert": "ADMIN",    "update": "ADMIN",    "delete": "ADMIN" },
+
+    "departments":         { "kind": "company", "tenant_column": "company_id", "select": "STAFF", "insert": "OWNER", "update": "OWNER", "delete": "OWNER" },
+    "business_settings":   { "kind": "company", "tenant_column": "company_id", "select": "STAFF", "insert": "OWNER", "update": "OWNER", "delete": "NONE" },
+    "company_setup_steps": { "kind": "company", "tenant_column": "company_id", "select": "OWNER", "insert": "OWNER", "update": "OWNER", "delete": "NONE" },
 
     "Tenant":                      { "kind": "custom", "select": "own company (any staff role)", "insert": "nobody", "update": "super admin", "delete": "nobody" },
     "Shop":                        { "kind": "custom", "select": "branches the user belongs to (STAFF)", "insert": "super admin", "update": "ADMIN of that branch", "delete": "super admin" },
@@ -44,6 +50,7 @@
     "user_branch_roles":           { "kind": "custom", "select": "own rows; ADMIN of that branch", "insert": "ADMIN of that branch", "update": "ADMIN of that branch", "delete": "ADMIN of that branch" },
     "staff_registration_requests": { "kind": "custom", "select": "applicant; ADMIN of the requested branch", "insert": "applicant (own row)", "update": "ADMIN of the requested branch", "delete": "nobody" },
     "auth_audit_logs":             { "kind": "custom", "select": "super admin (company); ADMIN for users of their branches", "insert": "only as yourself (actor_id or user_id = you), own company", "update": "nobody", "delete": "nobody" },
+    "admin_audit_logs":            { "kind": "custom", "select": "super admin (company); ADMIN for entries of their branches", "insert": "only as yourself (actor_id = you), own company", "update": "nobody", "delete": "nobody" },
     "AuditLog":                    { "kind": "custom", "select": "ADMIN of the company", "insert": "LEADS, only as yourself (adminId = you)", "update": "nobody", "delete": "nobody" },
 
     "RefreshToken":           { "kind": "system" },

@@ -347,3 +347,37 @@ export const sendRegistrationResultEmail = async (
     { userId: user.id, type: result.approved ? "REQUEST_APPROVED" : "REQUEST_REJECTED" },
   );
 };
+/**
+ * BE-13 INVITATION email. The link carries the one-time token; it is never logged or stored.
+ * The email_logs row is filed under the inviting admin (the invitee has no account yet).
+ * Email only: the invitee has no phone number on file until they accept.
+ */
+export const sendInvitationEmail = async (args: {
+  inviterId: string;
+  inviterName: string;
+  to: string;
+  companyName: string;
+  branchName: string;
+  role: string;
+  acceptUrl: string;
+  expiresAt: Date;
+}) => {
+  await deliver(
+    {
+      to: args.to,
+      subject: `${args.inviterName} invited you to join ${args.companyName}`,
+      headers: { "X-Template": "INVITATION" },
+      html: layout(`
+        ${heading("You're invited")}
+        <p>Hi,</p>
+        <p><strong>${escapeHtml(args.inviterName)}</strong> invited you to join
+        <strong>${escapeHtml(args.companyName)}</strong> (${escapeHtml(args.branchName)})
+        as <strong>${escapeHtml(args.role)}</strong>.</p>
+        ${button(args.acceptUrl, "Accept the invitation and create your account")}
+        <p>The link works once and expires on ${escapeHtml(args.expiresAt.toUTCString())}.</p>
+        <p>If you weren't expecting this, you can ignore this email.</p>
+      `),
+    },
+    { userId: args.inviterId, type: "INVITATION" },
+  );
+};

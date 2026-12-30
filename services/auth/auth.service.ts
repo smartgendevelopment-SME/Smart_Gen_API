@@ -1,4 +1,5 @@
 import { env } from "@/config/env";
+import { seedDefaultDepartments } from "@/services/admin/department.service";
 import { prisma } from "@/db/prisma";
 import { runAsSystem } from "@/db/rlsContext";
 import { randomToken, sha256Base64Url } from "@/utils/crypto.util";
@@ -297,6 +298,7 @@ export async function createInitialAdminUser(email: string, password: string, te
   const tenant = await prisma.tenant.create({
     data: { name: tenantName },
   });
+  await seedDefaultDepartments(prisma, tenant.id); // BE-13
 
   const passwordHash = await hashPassword(password);
   const fallbackFullName = email.split("@")[0] || tenantName;

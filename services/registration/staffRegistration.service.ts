@@ -129,6 +129,8 @@ async function submitNewRequest(
       invitation.tenantId === input.company_id &&
       invitation.shopId === shop.id &&
       !invitation.usedAt &&
+      !invitation.acceptedAt &&
+      !invitation.revokedAt && // BE-13: an admin can revoke an invitation
       invitation.expiresAt > new Date() &&
       (!invitation.email || invitation.email.toLowerCase() === (user.email ?? "").toLowerCase());
     if (!valid) throw new RegistrationError("INVITE_INVALID");

@@ -27,6 +27,7 @@ import {
 import taskRouter from "@/routes/task.routes";
 import registerRouter from "@/routes/register.routes";
 import adminRegistrationsRouter from "@/routes/adminRegistrations.routes";
+import adminSetupRouter, { filesRouter, invitationsPublicRouter, meRouter } from "@/routes/adminSetup.routes";
 
 const router = Router();
 
@@ -43,6 +44,11 @@ router.get("/v1/users/verify-email", verifyEmail);
 router.use("/v1/onboarding", onboardingRouter);
 // Must come before /v1/admin: that router is public, this one requires a branch admin.
 router.use("/v1/admin/registrations", adminRegistrationsRouter);
+// BE-13: authenticates per route, so the public /v1/admin routes below still match.
+router.use("/v1/admin", adminSetupRouter);
+router.use("/v1/invitations", invitationsPublicRouter); // invitation token, no access token
+router.use("/v1/files", filesRouter); // signed URL, no access token
+router.use("/v1/me", meRouter);
 router.use("/v1/admin", adminRouter);
 
 // Public Shop Onboarding Routes

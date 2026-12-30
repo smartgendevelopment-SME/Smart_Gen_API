@@ -67,3 +67,23 @@ function createRegisterRateLimiter(prefix: string, envVar: string, defaultLimit:
 export const registerAccountRateLimiter = createRegisterRateLimiter("register-account", "REGISTER_ACCOUNT_IP_LIMIT", 10);
 export const registerVerifyRateLimiter = createRegisterRateLimiter("register-verify", "REGISTER_VERIFY_IP_LIMIT", 15);
 export const registerResendRateLimiter = createRegisterRateLimiter("register-resend", "REGISTER_RESEND_IP_LIMIT", 10);
+/**
+ * PR #6 review: generic per-IP limit on GET /auth/reset/validate, POST /auth/reset and the legacy
+ * POST /auth/reset-password. The 256-bit token can't be guessed anyway; this just caps abuse.
+ * Default 30 requests per 15 minutes per IP (RESET_IP_LIMIT). In-memory: per API process.
+ */
+export const RESET_IP_WINDOW_MS = 15 * 60 * 1000;
+export const resetIpRateLimiter = rateLimit({
+  windowMs: RESET_IP_WINDOW_MS,
+  limit: () => Number(process.env.RESET_IP_LIMIT ?? 30),
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: Request) => `reset:${ipKeyGenerator(req.ip ?? "unknown")}`,
+  handler: (req, res) => {
+    const resetTime = (req as any).rateLimit?.resetTime as Date | undefined;
+    const seconds = Math.max(1, Math.ceil(((resetTime?.getTime() ?? Date.now() + RESET_IP_WINDOW_MS) - Date.now()) / 1000));
+    const err = new AuthError("TOO_MANY_REQUESTS", { retry_after_seconds: seconds });
+    res.set("Retry-After", String(seconds));
+    res.status(err.status).json(err.toJSON());
+  },
+});

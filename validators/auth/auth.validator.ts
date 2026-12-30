@@ -8,3 +8,18 @@ export const signInSchema = z.object({
 });
 
 export type SignInInput = z.infer<typeof signInSchema>;
+
+/** GET /auth/reset/validate?token= — a reset token is 43 base64url characters; anything else is just "expired". */
+export const resetValidateQuerySchema = z.object({ token: z.string().max(512).optional().default("") });
+
+/** POST /auth/reset { token, new_password } (BE-04). The password policy is checked by the service. */
+export const resetPasswordSchema = z.object({
+  token: z.string().min(1).max(512),
+  new_password: z.string().min(1).max(1024),
+});
+
+/** Legacy POST /auth/reset-password { token, password }. */
+export const legacyResetPasswordSchema = z.object({
+  token: z.string().min(1).max(512),
+  password: z.string().min(1).max(1024),
+});

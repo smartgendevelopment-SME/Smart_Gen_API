@@ -2,6 +2,7 @@ import { env } from "@/config/env";
 import { getRedis } from "@/config/redis";
 import { logger } from "@/config/logger.config";
 import { prisma } from "@/db/prisma";
+import { getDbContext, runAsSystem } from "@/db/rlsContext";
 import { DEFAULT_FEATURE_FLAGS, type FeatureFlagsMap } from "@/types/featureFlags.types";
 
 const TTL_SECONDS = 300;
@@ -39,12 +40,15 @@ export async function getFlags(tenantId: string): Promise<FeatureFlagsMap> {
     }
   }
 
-  const settings = await prisma.shopSettings.upsert({
-    where: { tenantId },
-    create: { tenantId, featureFlags: {} },
-    update: {},
-    select: { featureFlags: true },
-  });
+  // BE-09: flags are company-wide config keyed by the verified tenant id, not branch data.
+  const settings = await runAsSystem(() =>
+    prisma.shopSettings.upsert({
+      where: { tenantId },
+      create: { tenantId, featureFlags: {} },
+      update: {},
+      select: { featureFlags: true },
+    }),
+  );
 
   const merged = mergeFlags(settings.featureFlags);
 
@@ -70,9 +74,21 @@ export async function invalidateFlags(tenantId: string): Promise<void> {
 }
 
 // --- GENERIC CACHING SYSTEM (REDIS + IN-MEMORY FALLBACK) ---
+
+/**
+ * BE-09: data read inside a request is limited by row-level security to that user's branches,
+ * so a cached result must only be served back to the same user. The scope goes at the end of
+ * the key, so invalidation patterns such as `inv:<tenant>:<shop>:*` still match every user's copy.
+ */
+function scopedKey(key: string): string {
+  const ctx = getDbContext();
+  return ctx?.kind === "user" ? `${key}:rls:${ctx.userId}` : key;
+}
+
 const memoryCache = new Map<string, { value: any; expiresAt: number }>();
 
-export async function getCachedData<T>(key: string): Promise<T | null> {
+export async function getCachedData<T>(rawKey: string): Promise<T | null> {
+  const key = scopedKey(rawKey);
   const redis = getRedis();
   if (redis) {
     try {
@@ -97,7 +113,8 @@ export async function getCachedData<T>(key: string): Promise<T | null> {
   return null;
 }
 
-export async function setCachedData<T>(key: string, value: T, ttlSeconds: number = TTL_SECONDS): Promise<void> {
+export async function setCachedData<T>(rawKey: string, value: T, ttlSeconds: number = TTL_SECONDS): Promise<void> {
+  const key = scopedKey(rawKey);
   const redis = getRedis();
   if (redis) {
     try {

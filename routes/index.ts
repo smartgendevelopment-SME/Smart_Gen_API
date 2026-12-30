@@ -26,6 +26,7 @@ import {
   sendVerification as sendShopVerification,
 } from "@/controllers/shop.controller";
 import taskRouter from "@/routes/task.routes";
+import adminRegistrationsRouter from "@/routes/adminRegistrations.routes";
 
 const router = Router();
 
@@ -40,6 +41,8 @@ router.use("/v1/auth", authRouter);
 router.use("/v1/register", registerRouter); // BE-05 public routes + BE-07 registration-token routes
 router.get("/v1/users/verify-email", verifyEmail);
 router.use("/v1/onboarding", onboardingRouter);
+// Must come before /v1/admin: that router is public, this one requires a branch admin.
+router.use("/v1/admin/registrations", adminRegistrationsRouter);
 router.use("/v1/admin", adminRouter);
 
 // Public Shop Onboarding Routes

@@ -2,14 +2,26 @@ import type { Response } from "express";
 import type { AuthRequest } from "@/types/auth.types";
 import { logger } from "@/config/logger.config";
 import {
+  createCustomerScreenData,
+  createPosCheckoutSale,
+  getApprovalsData,
+  getAuditLogDetailData,
   getAuditLogScreenData,
+  getCustomerDetailData,
+  getCustomersScreenData,
   getInventoryScreenData,
+  getNotificationsData,
   getRepairsScreenData,
   getReportsScreenData,
+  getSalesCustomersData,
   getSalesScreenData,
   getSettingsScreenData,
+  getSetupStatusData,
   getUsersScreenData,
+  globalSearchData,
+  performApprovalActionData,
   updateSettingsScreenData,
+  updateSetupStepData,
 } from "@/services/dashboard/adminScreens.service";
 
 function buildAuthCtx(req: AuthRequest) {
@@ -27,11 +39,44 @@ export async function getSalesScreen(req: AuthRequest, res: Response) {
   if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
   try {
     const branch = typeof req.query.branch === "string" ? req.query.branch : "All branches";
-    const data = await getSalesScreenData(ctx, { branch });
+    const range = typeof req.query.range === "string" ? req.query.range : "7d";
+    const startDate = typeof req.query.startDate === "string" ? req.query.startDate : undefined;
+    const endDate = typeof req.query.endDate === "string" ? req.query.endDate : undefined;
+    const department =
+      typeof req.query.department === "string" ? req.query.department : "All departments";
+    const data = await getSalesScreenData(ctx, { branch, range, startDate, endDate, department });
     return res.status(200).json({ success: true, data });
   } catch (err: any) {
     logger.error({ err: err?.message }, "[SalesScreen] failed");
     return res.status(500).json({ success: false, message: "Failed to load sales data" });
+  }
+}
+
+export async function getSalesCustomers(req: AuthRequest, res: Response) {
+  const ctx = buildAuthCtx(req);
+  if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const branch = typeof req.query.branch === "string" ? req.query.branch : "All branches";
+    const data = await getSalesCustomersData(ctx, { branch });
+    return res.status(200).json({ success: true, data });
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "[SalesCustomers] failed");
+    return res.status(500).json({ success: false, message: "Failed to load customers" });
+  }
+}
+
+export async function postPosCheckout(req: AuthRequest, res: Response) {
+  const ctx = buildAuthCtx(req);
+  if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const data = await createPosCheckoutSale(ctx, req.body);
+    return res.status(201).json({ success: true, data });
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "[PosCheckout] failed");
+    return res.status(400).json({
+      success: false,
+      message: err?.message || "Failed to complete sale",
+    });
   }
 }
 
@@ -79,11 +124,29 @@ export async function getAuditLogScreen(req: AuthRequest, res: Response) {
   const ctx = buildAuthCtx(req);
   if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
   try {
-    const data = await getAuditLogScreenData(ctx);
+    const branch = typeof req.query.branch === "string" ? req.query.branch : "All branches";
+    const range = typeof req.query.range === "string" ? req.query.range : "7d";
+    const startDate = typeof req.query.startDate === "string" ? req.query.startDate : undefined;
+    const endDate = typeof req.query.endDate === "string" ? req.query.endDate : undefined;
+    const data = await getAuditLogScreenData(ctx, { branch, range, startDate, endDate });
     return res.status(200).json({ success: true, data });
   } catch (err: any) {
     logger.error({ err: err?.message }, "[AuditLogScreen] failed");
     return res.status(500).json({ success: false, message: "Failed to load audit log data" });
+  }
+}
+
+export async function getAuditLogDetail(req: AuthRequest, res: Response) {
+  const ctx = buildAuthCtx(req);
+  if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const id = String(req.params.id || "");
+    const data = await getAuditLogDetailData(ctx, id);
+    if (!data) return res.status(404).json({ success: false, message: "Audit entry not found" });
+    return res.status(200).json({ success: true, data });
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "[AuditLogDetail] failed");
+    return res.status(500).json({ success: false, message: "Failed to load audit log detail" });
   }
 }
 
@@ -105,11 +168,112 @@ export async function getReportsScreen(req: AuthRequest, res: Response) {
   try {
     const branch = typeof req.query.branch === "string" ? req.query.branch : "All branches";
     const range = typeof req.query.range === "string" ? req.query.range : "7d";
-    const data = await getReportsScreenData(ctx, { branch, range });
+    const startDate = typeof req.query.startDate === "string" ? req.query.startDate : undefined;
+    const endDate = typeof req.query.endDate === "string" ? req.query.endDate : undefined;
+    const department =
+      typeof req.query.department === "string" ? req.query.department : "All departments";
+    const data = await getReportsScreenData(ctx, { branch, range, startDate, endDate, department });
     return res.status(200).json({ success: true, data });
   } catch (err: any) {
     logger.error({ err: err?.message }, "[ReportsScreen] failed");
     return res.status(500).json({ success: false, message: "Failed to load reports data" });
+  }
+}
+
+export async function getNotifications(req: AuthRequest, res: Response) {
+  const ctx = buildAuthCtx(req);
+  if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const branch = typeof req.query.branch === "string" ? req.query.branch : "All branches";
+    const data = await getNotificationsData(ctx, { branch });
+    return res.status(200).json({ success: true, data });
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "[Notifications] failed");
+    return res.status(500).json({ success: false, message: "Failed to load notifications" });
+  }
+}
+
+export async function getGlobalSearch(req: AuthRequest, res: Response) {
+  const ctx = buildAuthCtx(req);
+  if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const q = typeof req.query.q === "string" ? req.query.q : "";
+    const branch = typeof req.query.branch === "string" ? req.query.branch : "All branches";
+    const data = await globalSearchData(ctx, { q, branch });
+    return res.status(200).json({ success: true, data });
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "[GlobalSearch] failed");
+    return res.status(500).json({ success: false, message: "Failed to search" });
+  }
+}
+
+export async function getSetupStatus(req: AuthRequest, res: Response) {
+  const ctx = buildAuthCtx(req);
+  if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const data = await getSetupStatusData(ctx);
+    return res.status(200).json({ success: true, data });
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "[SetupStatus] failed");
+    return res.status(500).json({ success: false, message: "Failed to load setup status" });
+  }
+}
+
+export async function updateSetupStep(req: AuthRequest, res: Response) {
+  const ctx = buildAuthCtx(req);
+  if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const body = (req.body ?? {}) as {
+      step?: "branches" | "invoice_numbering" | "templates" | "team" | "notifications";
+      values?: Record<string, any>;
+    };
+    if (!body.step) {
+      return res.status(422).json({ success: false, message: "Setup step is required" });
+    }
+    const data = await updateSetupStepData(ctx, { step: body.step, values: body.values ?? {} });
+    return res.status(200).json({ success: true, data });
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "[UpdateSetupStep] failed");
+    return res.status(500).json({ success: false, message: err?.message || "Failed to update setup step" });
+  }
+}
+
+export async function getApprovals(req: AuthRequest, res: Response) {
+  const ctx = buildAuthCtx(req);
+  if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const branch = typeof req.query.branch === "string" ? req.query.branch : "All branches";
+    const data = await getApprovalsData(ctx, { branch });
+    return res.status(200).json({ success: true, data });
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "[Approvals] failed");
+    return res.status(500).json({ success: false, message: "Failed to load approvals" });
+  }
+}
+
+export async function performApprovalAction(req: AuthRequest, res: Response) {
+  const ctx = buildAuthCtx(req);
+  if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const body = (req.body ?? {}) as {
+      type?: "payment" | "stock" | "overdue";
+      rawId?: string;
+      action?: string;
+      value?: number;
+    };
+    if (!body.type || !body.rawId || !body.action) {
+      return res.status(422).json({ success: false, message: "type, rawId, and action are required" });
+    }
+    const data = await performApprovalActionData(ctx, {
+      type: body.type,
+      rawId: body.rawId,
+      action: body.action,
+      value: body.value,
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "[ApprovalAction] failed");
+    return res.status(500).json({ success: false, message: err?.message || "Action failed" });
   }
 }
 
@@ -128,5 +292,50 @@ export async function updateSettingsScreen(req: AuthRequest, res: Response) {
   } catch (err: any) {
     logger.error({ err: err?.message }, "[UpdateSettingsScreen] failed");
     return res.status(500).json({ success: false, message: "Failed to save settings" });
+  }
+}
+
+export async function getCustomersScreen(req: AuthRequest, res: Response) {
+  const ctx = buildAuthCtx(req);
+  if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const branch = typeof req.query.branch === "string" ? req.query.branch : "All branches";
+    const range = typeof req.query.range === "string" ? req.query.range : "30d";
+    const startDate = typeof req.query.startDate === "string" ? req.query.startDate : undefined;
+    const endDate = typeof req.query.endDate === "string" ? req.query.endDate : undefined;
+    const data = await getCustomersScreenData(ctx, { branch, range, startDate, endDate });
+    return res.status(200).json({ success: true, data });
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "[CustomersScreen] failed");
+    return res.status(500).json({ success: false, message: "Failed to load customers" });
+  }
+}
+
+export async function getCustomerDetail(req: AuthRequest, res: Response) {
+  const ctx = buildAuthCtx(req);
+  if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const id = String(req.params.id || "");
+    const range = typeof req.query.range === "string" ? req.query.range : "30d";
+    const startDate = typeof req.query.startDate === "string" ? req.query.startDate : undefined;
+    const endDate = typeof req.query.endDate === "string" ? req.query.endDate : undefined;
+    const data = await getCustomerDetailData(ctx, id, { range, startDate, endDate });
+    if (!data) return res.status(404).json({ success: false, message: "Customer not found" });
+    return res.status(200).json({ success: true, data });
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "[CustomerDetail] failed");
+    return res.status(500).json({ success: false, message: "Failed to load customer detail" });
+  }
+}
+
+export async function postCreateCustomerScreen(req: AuthRequest, res: Response) {
+  const ctx = buildAuthCtx(req);
+  if (!ctx) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const data = await createCustomerScreenData(ctx, req.body);
+    return res.status(201).json({ success: true, data });
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "[CreateCustomer] failed");
+    return res.status(400).json({ success: false, message: err?.message || "Failed to create customer" });
   }
 }

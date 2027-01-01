@@ -77,16 +77,70 @@ async function resolveShopFilter(tenantId: string, branch?: string) {
 const SALES_CACHE_TTL_MS = 30_000;
 const salesCache = new Map<string, { expiresAt: number; data: any }>();
 
-export async function getSalesScreenData(auth: ScreenAuthContext, opts: { branch?: string } = {}) {
-  const cacheKey = `${auth.tenant_id}:${opts.branch || "All branches"}`;
+function detectBankName(notes?: string | null, ref?: string | null, method?: string): string | null {
+  if (method !== "CARD" && method !== "BANK_TRANSFER") return null;
+  const hay = `${notes || ""} ${ref || ""}`.toLowerCase();
+  if (hay.includes("sampath")) return "Sampath Bank";
+  if (hay.includes("commercial") || hay.includes("combank")) return "Commercial Bank";
+  if (hay.includes("hnb") || hay.includes("hatton")) return "HNB";
+  if (hay.includes("boc") || hay.includes("bank of ceylon")) return "Bank of Ceylon";
+  if (hay.includes("peoples") || hay.includes("people's")) return "People's Bank";
+  if (hay.includes("seylan")) return "Seylan Bank";
+  if (hay.includes("ntb") || hay.includes("nations trust")) return "Nations Trust Bank";
+  if (hay.includes("dfcc")) return "DFCC Bank";
+  if (hay.includes("ndb")) return "NDB Bank";
+  if (hay.includes("hsbc")) return "HSBC";
+  if (hay.includes("amex")) return "Amex";
+  if (hay.includes("frimi")) return "FriMi";
+  return method === "CARD" ? "Card Terminal (General)" : "Direct Bank Transfer";
+}
+
+export async function getSalesScreenData(
+  auth: ScreenAuthContext,
+  opts: { branch?: string; range?: string; startDate?: string; endDate?: string; department?: string } = {},
+) {
+  const branchKey = opts.branch || "All branches";
+  const deptKey = opts.department || "All departments";
+  const rangeKey =
+    opts.range === "custom" && opts.startDate && opts.endDate
+      ? "custom"
+      : opts.range === "30d"
+        ? "30d"
+        : opts.range === "90d"
+          ? "90d"
+          : "7d";
+  const cacheKey =
+    rangeKey === "custom"
+      ? `${auth.tenant_id}:${branchKey}:${deptKey}:custom:${opts.startDate}:${opts.endDate}`
+      : `${auth.tenant_id}:${branchKey}:${deptKey}:${rangeKey}`;
   const cached = salesCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.data;
   }
 
+  const now = new Date();
+  const startOfToday = new Date(now);
+  startOfToday.setHours(0, 0, 0, 0);
+
+  let rangeStart = new Date(startOfToday);
+  let rangeEnd = new Date(startOfToday);
+  rangeEnd.setDate(rangeEnd.getDate() + 1);
+
+  if (rangeKey === "custom" && opts.startDate && opts.endDate) {
+    const parsedStart = new Date(`${opts.startDate}T00:00:00`);
+    const parsedEnd = new Date(`${opts.endDate}T23:59:59.999`);
+    if (!Number.isNaN(parsedStart.getTime()) && !Number.isNaN(parsedEnd.getTime())) {
+      rangeStart = parsedStart;
+      rangeEnd = parsedEnd;
+    }
+  } else {
+    const days = rangeKey === "90d" ? 90 : rangeKey === "30d" ? 30 : 7;
+    rangeStart.setDate(rangeStart.getDate() - (days - 1));
+  }
+
   return runAsSystem(async () => {
-    const { shops, shopById, shopWhere } = await resolveShopFilter(auth.tenant_id, opts.branch);
-    const [parts, payments] = await Promise.all([
+    const { shops, shopById, shopWhere } = await resolveShopFilter(auth.tenant_id, branchKey);
+    const [parts, allRangePayments, repairPartsUsed, users] = await Promise.all([
       prisma.partsInventory.findMany({
         where: { tenantId: auth.tenant_id, isActive: true, ...shopWhere },
         orderBy: { partName: "asc" },
@@ -102,21 +156,57 @@ export async function getSalesScreenData(auth: ScreenAuthContext, opts: { branch
         },
       }),
       prisma.payment.findMany({
-        where: { tenantId: auth.tenant_id, ...shopWhere },
+        where: {
+          tenantId: auth.tenant_id,
+          paymentDate: { gte: rangeStart, lte: rangeEnd },
+        },
         orderBy: { paymentDate: "desc" },
-        take: 50,
+        take: 250,
         select: {
           id: true,
+          shopId: true,
+          repairId: true,
+          userId: true,
           transactionReference: true,
           paymentMethod: true,
           status: true,
           amount: true,
+          notes: true,
           paymentDate: true,
           customer: { select: { name: true, phone: true } },
           shop: { select: { name: true } },
         },
       }),
+      prisma.repairPartsUsed.findMany({
+        where: {
+          addedAt: { gte: rangeStart, lte: rangeEnd },
+          repair: { tenantId: auth.tenant_id, ...shopWhere },
+        },
+        select: {
+          quantityUsed: true,
+          totalPrice: true,
+          part: { select: { partName: true, category: true } },
+        },
+      }),
+      prisma.user.findMany({
+        where: { tenantId: auth.tenant_id },
+        select: { id: true, fullName: true, name: true },
+      }),
     ]);
+
+    const userMap = new Map(users.map((u) => [u.id, u.fullName || u.name || "Staff"]));
+    const activeShopId =
+      branchKey && branchKey !== "All branches"
+        ? shops.find((s) => s.name.toLowerCase() === branchKey.toLowerCase())?.id ?? null
+        : null;
+
+    // Filter payments by branch & department
+    const payments = allRangePayments.filter((p) => {
+      if (activeShopId && p.shopId !== activeShopId) return false;
+      if (deptKey === "Repair" && !p.repairId) return false;
+      if (deptKey === "Sales" && p.repairId) return false;
+      return true;
+    });
 
     const products = parts.map((p) => ({
       id: p.id,
@@ -129,25 +219,227 @@ export async function getSalesScreenData(auth: ScreenAuthContext, opts: { branch
       visual: inferVisual(p.category),
     }));
 
-    const completedRevenue = payments
-      .filter((p) => p.status === "COMPLETED")
+    const completedPayments = payments.filter((p) => p.status === "COMPLETED");
+    const pendingPaymentsList = payments.filter((p) => p.status === "PENDING");
+
+    const completedRevenue = completedPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const salesToday = completedPayments
+      .filter((p) => p.paymentDate >= startOfToday)
       .reduce((sum, p) => sum + Number(p.amount || 0), 0);
-    const pendingCount = payments.filter((p) => p.status === "PENDING").length;
+    const pendingCount = pendingPaymentsList.length;
+    const unpaidAmount = pendingPaymentsList.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const overdueCount = pendingPaymentsList.filter(
+      (p) => Date.now() - p.paymentDate.getTime() > 24 * 60 * 60 * 1000,
+    ).length;
+
+    // Sales & collections time-series
+    const trend: Array<{
+      day: string;
+      invoices: number;
+      sales: number;
+      repairInvoices: number;
+      repairSales: number;
+      counterInvoices: number;
+      counterSales: number;
+    }> = [];
+
+    const buildBucket = (label: string, bStart: Date, bEnd: Date) => {
+      const inBucket = completedPayments.filter(
+        (p) => p.paymentDate >= bStart && p.paymentDate <= bEnd,
+      );
+      const repairOnly = inBucket.filter((p) => Boolean(p.repairId));
+      const counterOnly = inBucket.filter((p) => !p.repairId);
+      return {
+        day: label,
+        invoices: inBucket.length,
+        sales: inBucket.reduce((s, p) => s + Number(p.amount || 0), 0),
+        repairInvoices: repairOnly.length,
+        repairSales: repairOnly.reduce((s, p) => s + Number(p.amount || 0), 0),
+        counterInvoices: counterOnly.length,
+        counterSales: counterOnly.reduce((s, p) => s + Number(p.amount || 0), 0),
+      };
+    };
+
+    if (rangeKey === "custom" && opts.startDate && opts.endDate) {
+      const startMs = rangeStart.getTime();
+      const endMs = rangeEnd.getTime();
+      const totalDays = Math.max(1, Math.ceil((endMs - startMs) / (1000 * 60 * 60 * 24)));
+      const buckets = Math.min(7, totalDays);
+      const bucketMs = (endMs - startMs) / buckets;
+      for (let i = 0; i < buckets; i++) {
+        const bStart = new Date(startMs + i * bucketMs);
+        const bEnd = new Date(startMs + (i + 1) * bucketMs);
+        const label = bStart.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+        trend.push(buildBucket(label, bStart, bEnd));
+      }
+    } else {
+      const seriesBuckets = rangeKey === "7d" ? 7 : 6;
+      const bucketDays = rangeKey === "7d" ? 1 : rangeKey === "30d" ? 5 : 15;
+      for (let i = seriesBuckets - 1; i >= 0; i--) {
+        const end = new Date(startOfToday);
+        end.setDate(end.getDate() - i * bucketDays + 1);
+        const start = new Date(end);
+        start.setDate(start.getDate() - bucketDays);
+        const bEnd = new Date(end.getTime() - 1);
+        const label =
+          rangeKey === "7d"
+            ? start.toLocaleDateString("en-US", { weekday: "short" })
+            : start.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+        trend.push(buildBucket(label, start, bEnd));
+      }
+    }
+
+    // Payment methods breakdown
+    const methodTotals: Record<string, number> = {
+      Cash: 0,
+      Card: 0,
+      Transfer: 0,
+    };
+    const bankMap = new Map<
+      string,
+      { bank: string; cardAmount: number; transferAmount: number; total: number; count: number }
+    >();
+
+    for (const p of completedPayments) {
+      const amt = Number(p.amount || 0);
+      if (p.paymentMethod === "CASH") {
+        methodTotals.Cash += amt;
+      } else if (p.paymentMethod === "CARD") {
+        methodTotals.Card += amt;
+      } else {
+        methodTotals.Transfer += amt;
+      }
+
+      const bankName = detectBankName(p.notes, p.transactionReference, p.paymentMethod);
+      if (bankName) {
+        const cur = bankMap.get(bankName) ?? {
+          bank: bankName,
+          cardAmount: 0,
+          transferAmount: 0,
+          total: 0,
+          count: 0,
+        };
+        if (p.paymentMethod === "CARD") cur.cardAmount += amt;
+        else cur.transferAmount += amt;
+        cur.total += amt;
+        cur.count += 1;
+        bankMap.set(bankName, cur);
+      }
+    }
+
+    const totalCollected = Math.max(1, methodTotals.Cash + methodTotals.Card + methodTotals.Transfer);
+    const paymentMethods = [
+      {
+        name: "Cash",
+        pct: completedRevenue > 0 ? Math.round((methodTotals.Cash / totalCollected) * 100) : 0,
+        amount: methodTotals.Cash,
+        color: "#02A9B7",
+      },
+      {
+        name: "Card",
+        pct: completedRevenue > 0 ? Math.round((methodTotals.Card / totalCollected) * 100) : 0,
+        amount: methodTotals.Card,
+        color: "#EA9127",
+      },
+      {
+        name: "Transfer",
+        pct: completedRevenue > 0 ? Math.round((methodTotals.Transfer / totalCollected) * 100) : 0,
+        amount: methodTotals.Transfer,
+        color: "#038593",
+      },
+    ];
+
+    const bankBreakdown = Array.from(bankMap.values()).sort((a, b) => b.total - a.total);
+
+    // Top selling items (from repairPartsUsed, or fallback to top inventory items by value)
+    const itemMap = new Map<
+      string,
+      { name: string; units: number; amount: number; icon: "screen" | "battery" | "charger" | "case" | "audio" }
+    >();
+    for (const u of repairPartsUsed) {
+      const key = u.part?.partName || "Part";
+      const cur = itemMap.get(key) ?? {
+        name: key,
+        units: 0,
+        amount: 0,
+        icon:
+          inferVisual(u.part?.category) === "screen"
+            ? "screen"
+            : inferVisual(u.part?.category) === "battery"
+              ? "battery"
+              : inferVisual(u.part?.category) === "charger"
+                ? "charger"
+                : "case",
+      };
+      cur.units += Number(u.quantityUsed || 0);
+      cur.amount += Number(u.totalPrice || 0);
+      itemMap.set(key, cur);
+    }
+
+    let topSellingItems = Array.from(itemMap.values())
+      .sort((a, b) => b.amount - a.amount)
+      .slice(0, 5);
+
+    if (topSellingItems.length === 0) {
+      topSellingItems = parts.slice(0, 5).map((p) => {
+        const v = inferVisual(p.category);
+        return {
+          name: p.partName,
+          units: p.quantityInStock,
+          amount: Number(p.sellingPrice || 0) * Math.max(0, p.quantityInStock),
+          icon: (v === "screen" || v === "battery" || v === "charger" ? v : "case") as
+            | "screen"
+            | "battery"
+            | "charger"
+            | "case",
+        };
+      });
+    }
+
+    // Sales by branch across all tenant shops in range
+    const rawBranchTotals = shops.map((s) => {
+      const amt = allRangePayments
+        .filter((p) => {
+          if (p.shopId !== s.id || p.status !== "COMPLETED") return false;
+          if (deptKey === "Repair" && !p.repairId) return false;
+          if (deptKey === "Sales" && p.repairId) return false;
+          return true;
+        })
+        .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+      return { name: s.name, amount: amt };
+    });
+    const maxBranch = Math.max(1, ...rawBranchTotals.map((b) => b.amount));
+    const salesByBranch = rawBranchTotals
+      .sort((a, b) => b.amount - a.amount)
+      .map((b) => ({ name: b.name, amount: b.amount, max: maxBranch }));
 
     const payload = {
       branches: ["All branches", ...shops.map((s) => s.name)],
       products,
       summary: {
         totalRevenue: completedRevenue,
+        salesToday,
         totalInvoices: payments.length,
         pendingPayments: pendingCount,
+        unpaidAmount,
+        unpaidCount: pendingCount,
+        overdueInvoices: overdueCount,
       },
+      trend,
+      paymentMethods,
+      bankBreakdown,
+      topSellingItems,
+      salesByBranch,
       invoices: payments.map((p) => ({
         id: p.id,
         reference: p.transactionReference || p.id.slice(-8).toUpperCase(),
         customerName: p.customer?.name ?? "Walk-in Customer",
+        phoneSuffix: p.customer?.phone ? p.customer.phone.slice(-4) : undefined,
         branch: p.shop?.name ?? "Colombo",
+        cashier: (p.userId && userMap.get(p.userId)) || p.shop?.name || "Front desk",
         method: p.paymentMethod,
+        bankName: detectBankName(p.notes, p.transactionReference, p.paymentMethod),
+        isRepair: Boolean(p.repairId),
         status: p.status,
         amount: Number(p.amount || 0),
         date: p.paymentDate.toISOString(),
@@ -159,10 +451,254 @@ export async function getSalesScreenData(auth: ScreenAuthContext, opts: { branch
   });
 }
 
+export async function getSalesCustomersData(
+  auth: ScreenAuthContext,
+  opts: { branch?: string } = {},
+) {
+  return runAsSystem(async () => {
+    const { shopWhere } = await resolveShopFilter(auth.tenant_id, opts.branch);
+    const [customers, repairs] = await Promise.all([
+      prisma.customer.findMany({
+        where: { tenantId: auth.tenant_id, ...shopWhere },
+        orderBy: { createdAt: "desc" },
+        take: 40,
+        select: { id: true, name: true, phone: true, email: true },
+      }),
+      prisma.repair.findMany({
+        where: {
+          tenantId: auth.tenant_id,
+          status: { in: ["NOT_STARTED", "IN_PROGRESS", "READY_TO_TAKE"] },
+          ...shopWhere,
+        },
+        orderBy: { createdAt: "desc" },
+        take: 25,
+        select: {
+          id: true,
+          reference: true,
+          estimatedCost: true,
+          customer: { select: { id: true, name: true, phone: true } },
+          device: { select: { brand: true, model: true } },
+        },
+      }),
+    ]);
+    return {
+      customers: customers.map((c) => ({
+        id: c.id,
+        name: c.name,
+        phone: c.phone || "",
+        email: c.email || "",
+      })),
+      repairs: repairs.map((r) => ({
+        id: r.id,
+        reference: r.reference,
+        device: `${r.device.brand} ${r.device.model}`,
+        customerId: r.customer.id,
+        customerName: r.customer.name,
+        customerPhone: r.customer.phone || "",
+        estimatedCost: r.estimatedCost ?? 0,
+      })),
+    };
+  });
+}
+
+export interface PosCheckoutPayload {
+  branch?: string;
+  customerId?: string | null;
+  customerName?: string;
+  customerPhone?: string;
+  repairId?: string | null;
+  items: Array<{
+    partId: string;
+    name: string;
+    sku: string;
+    qty: number;
+    unitPrice: number;
+    discountAmount: number;
+  }>;
+  subtotal: number;
+  itemDiscounts: number;
+  orderDiscount: number;
+  vatAmount: number;
+  total: number;
+  notes?: string;
+  payments: Array<{
+    method: "CASH" | "CARD" | "BANK_TRANSFER";
+    amount: number;
+    bankName?: string;
+    referenceLast4?: string;
+  }>;
+}
+
+export async function createPosCheckoutSale(
+  auth: ScreenAuthContext,
+  payload: PosCheckoutPayload,
+) {
+  if (!payload.items || payload.items.length === 0) {
+    throw new Error("Cart is empty");
+  }
+  if (!payload.payments || payload.payments.length === 0) {
+    throw new Error("At least one payment method is required");
+  }
+
+  return runAsSystem(async () => {
+    const { shops } = await resolveShopFilter(auth.tenant_id, payload.branch);
+    const targetShop =
+      (payload.branch && payload.branch !== "All branches"
+        ? shops.find((s) => s.name.toLowerCase() === payload.branch!.toLowerCase())
+        : null) ||
+      (auth.shop_id ? shops.find((s) => s.id === auth.shop_id) : null) ||
+      shops[0];
+
+    if (!targetShop) throw new Error("No active branch found");
+
+    const currentUser = await prisma.user.findUnique({
+      where: { id: auth.user_id },
+      select: { fullName: true, name: true },
+    });
+    const cashierName = currentUser?.fullName || currentUser?.name || "Cashier";
+
+    const baseRef = `INV-SG-${Date.now().toString().slice(-6)}`;
+    const now = new Date();
+
+    const result = await prisma.$transaction(async (tx) => {
+      let resolvedCustomerId = payload.customerId || null;
+      let resolvedCustomerName = payload.customerName || "Walk-in Customer";
+      let resolvedCustomerPhone = payload.customerPhone || "";
+
+      if (!resolvedCustomerId && payload.customerName?.trim() && payload.customerName.trim() !== "Walk-in Customer") {
+        const createdCust = await tx.customer.create({
+          data: {
+            tenantId: auth.tenant_id,
+            shopId: targetShop.id,
+            name: payload.customerName.trim(),
+            phone: payload.customerPhone?.trim() || null,
+          },
+          select: { id: true, name: true, phone: true },
+        });
+        resolvedCustomerId = createdCust.id;
+        resolvedCustomerName = createdCust.name;
+        resolvedCustomerPhone = createdCust.phone || "";
+      }
+
+      // Decrement inventory stock for each real part
+      for (const item of payload.items) {
+        if (!item.partId.startsWith("resumed-")) {
+          const part = await tx.partsInventory.findUnique({
+            where: { id: item.partId },
+            select: { id: true, quantityInStock: true, partName: true },
+          });
+          if (part) {
+            const nextQty = Math.max(0, part.quantityInStock - Math.max(1, item.qty));
+            await tx.partsInventory.update({
+              where: { id: part.id },
+              data: { quantityInStock: nextQty },
+            });
+          }
+        }
+      }
+
+      const totalPaid = payload.payments.reduce((s, p) => s + Number(p.amount || 0), 0);
+      const changeGiven = Math.max(0, totalPaid - payload.total);
+
+      // Create payment record(s) — split payments create one row per method so bank/method breakdown stays exact
+      const createdPayments = [];
+      for (let idx = 0; idx < payload.payments.length; idx++) {
+        const leg = payload.payments[idx];
+        // For CASH leg, record net cash applied toward invoice (after change) if totalPaid > total
+        const appliedAmount =
+          leg.method === "CASH" && changeGiven > 0
+            ? Math.max(0, Number(leg.amount) - changeGiven)
+            : Number(leg.amount);
+        const legRef = payload.payments.length === 1 ? baseRef : `${baseRef}-${idx + 1}`;
+        const bankTag =
+          leg.method !== "CASH" && leg.bankName
+            ? `Bank: ${leg.bankName}${leg.referenceLast4 ? ` (${leg.referenceLast4})` : ""}`
+            : "";
+        const combinedNotes = [
+          bankTag,
+          payload.notes?.trim() || "",
+          `POS ${payload.items.length} item(s)`,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+
+        const pay = await tx.payment.create({
+          data: {
+            tenantId: auth.tenant_id,
+            shopId: targetShop.id,
+            repairId: payload.repairId || null,
+            customerId: resolvedCustomerId,
+            paymentMethod: leg.method,
+            paymentType: payload.payments.length > 1 ? "PARTIAL" : "FULL",
+            amount: appliedAmount,
+            transactionReference: legRef,
+            status: "COMPLETED",
+            paymentDate: now,
+            userId: auth.user_id,
+            notes: combinedNotes,
+          },
+          select: { id: true, transactionReference: true, paymentMethod: true, amount: true },
+        });
+        createdPayments.push({
+          id: pay.id,
+          reference: pay.transactionReference || legRef,
+          method: leg.method,
+          tendered: Number(leg.amount),
+          applied: Number(pay.amount),
+          bankName: leg.bankName || null,
+          referenceLast4: leg.referenceLast4 || null,
+        });
+      }
+
+      return {
+        invoiceRef: baseRef,
+        issuedAt: now.toISOString(),
+        branchName: targetShop.name,
+        branchAddress: [targetShop.address, targetShop.city].filter(Boolean).join(", ") || "Colombo",
+        branchPhone: targetShop.phone || "+94 11 234 5678",
+        cashierName,
+        customer: {
+          id: resolvedCustomerId,
+          name: resolvedCustomerName,
+          phoneSuffix: resolvedCustomerPhone ? resolvedCustomerPhone.slice(-4) : undefined,
+        },
+        items: payload.items,
+        subtotal: payload.subtotal,
+        itemDiscounts: payload.itemDiscounts,
+        orderDiscount: payload.orderDiscount,
+        vatAmount: payload.vatAmount,
+        total: payload.total,
+        totalPaid,
+        changeGiven,
+        notes: payload.notes || "",
+        payments: createdPayments,
+      };
+    });
+
+    salesCache.clear();
+    screenCache.clear();
+    return result;
+  });
+}
+
+const SCREEN_CACHE_TTL_MS = 30_000;
+const screenCache = new Map<string, { expiresAt: number; data: any }>();
+
+async function withScreenCache<T>(key: string, loader: () => Promise<T>): Promise<T> {
+  const cached = screenCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data as T;
+  }
+  const data = await loader();
+  screenCache.set(key, { expiresAt: Date.now() + SCREEN_CACHE_TTL_MS, data });
+  return data;
+}
+
 // ───────────────────────── 2. REPAIRS ─────────────────────────
 
 export async function getRepairsScreenData(auth: ScreenAuthContext, opts: { branch?: string; range?: string } = {}) {
-  return runAsSystem(async () => {
+  return withScreenCache(`repairs:${auth.tenant_id}:${opts.branch || "All branches"}:${opts.range || "7d"}`, () =>
+  runAsSystem(async () => {
     const { shops, shopWhere } = await resolveShopFilter(auth.tenant_id, opts.branch);
     const now = new Date();
     const startOfToday = new Date(now);
@@ -278,13 +814,14 @@ export async function getRepairsScreenData(auth: ScreenAuthContext, opts: { bran
       jobs,
       activity,
     };
-  });
+  }));
 }
 
 // ───────────────────────── 3. INVENTORY ─────────────────────────
 
 export async function getInventoryScreenData(auth: ScreenAuthContext, opts: { branch?: string } = {}) {
-  return runAsSystem(async () => {
+  return withScreenCache(`inventory:${auth.tenant_id}:${opts.branch || "All branches"}`, () =>
+  runAsSystem(async () => {
     const { shops, shopById, shopWhere } = await resolveShopFilter(auth.tenant_id, opts.branch);
     const [parts, poInTransit, recentPOs] = await Promise.all([
       prisma.partsInventory.findMany({
@@ -351,13 +888,14 @@ export async function getInventoryScreenData(auth: ScreenAuthContext, opts: { br
       alerts,
       movements,
     };
-  });
+  }));
 }
 
 // ───────────────────────── 4. USERS & ROLES ─────────────────────────
 
 export async function getUsersScreenData(auth: ScreenAuthContext, opts: { branch?: string } = {}) {
-  return runAsSystem(async () => {
+  return withScreenCache(`users:${auth.tenant_id}:${opts.branch || "All branches"}`, () =>
+  runAsSystem(async () => {
     const { shops, shopById, shopWhere } = await resolveShopFilter(auth.tenant_id, opts.branch);
     const [users, pendingRequests, invitations] = await Promise.all([
       prisma.user.findMany({
@@ -432,54 +970,373 @@ export async function getUsersScreenData(auth: ScreenAuthContext, opts: { branch
         active: !inv.usedAt && inv.expiresAt >= new Date(),
       })),
     };
-  });
+  }));
 }
 
 // ───────────────────────── 5. AUDIT LOG ─────────────────────────
 
-export async function getAuditLogScreenData(auth: ScreenAuthContext) {
-  return runAsSystem(async () => {
-    const [authLogs, repairEvents] = await Promise.all([
-      prisma.authAuditLog.findMany({
-        where: { tenantId: auth.tenant_id },
-        orderBy: { createdAt: "desc" },
-        take: 40,
-      }),
-      prisma.repairTimelineEvent.findMany({
-        orderBy: { createdAt: "desc" },
-        take: 40,
-        select: {
-          id: true,
-          type: true,
-          description: true,
-          createdAt: true,
-          repair: {
+function formatColomboServerTime(date: Date): string {
+  return date.toLocaleString("en-GB", {
+    timeZone: "Asia/Colombo",
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  });
+}
+
+function formatAuditRoleLabel(role?: string | null): string {
+  if (!role) return "Staff";
+  if (role === "ADMIN") return "Admin";
+  if (role === "MANAGER") return "Manager";
+  if (role === "FRONT_DESK") return "Front desk";
+  if (role === "TECHNICIAN") return "Technician";
+  return "Staff";
+}
+
+function maskEmailShort(email?: string | null): string {
+  if (!email || !email.includes("@")) return "—";
+  const [local, domain] = email.split("@");
+  return `${local.slice(0, 1)}***@${domain}`;
+}
+
+function humanizeAuthEvent(event: string): string {
+  const map: Record<string, string> = {
+    LOGIN_SUCCESS: "Signed in successfully",
+    LOGIN_FAILED: "Sign-in did not complete",
+    LOGIN_LOCKED: "Account temporarily locked",
+    LOGOUT: "Signed out",
+    PASSWORD_RESET_REQUESTED: "Password reset link requested",
+    PASSWORD_RESET_COMPLETED: "Password reset completed",
+    PASSWORD_CHANGED: "Password changed",
+    REGISTRATION_SUBMITTED: "New registration request submitted",
+    REQUEST_APPROVED: "Registration request approved",
+    REQUEST_REJECTED: "Registration request declined",
+    INVITATION_CREATED: "Invitation code created",
+    INVITATION_USED: "Invitation code redeemed",
+  };
+  return map[event] || event.replace(/_/g, " ").toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
+}
+
+export async function getAuditLogScreenData(
+  auth: ScreenAuthContext,
+  opts: { branch?: string; range?: string; startDate?: string; endDate?: string } = {},
+) {
+  const branchKey = opts.branch || "All branches";
+  const isCustom = opts.range === "custom" && opts.startDate && opts.endDate;
+  const rangeKey = isCustom ? "custom" : opts.range === "30d" ? "30d" : opts.range === "90d" ? "90d" : "7d";
+  const days = rangeKey === "90d" ? 90 : rangeKey === "30d" ? 30 : 7;
+  let rangeStart = new Date();
+  let rangeEnd = new Date();
+  if (isCustom) {
+    const ps = new Date(`${opts.startDate}T00:00:00`);
+    const pe = new Date(`${opts.endDate}T23:59:59.999`);
+    if (!Number.isNaN(ps.getTime()) && !Number.isNaN(pe.getTime())) {
+      rangeStart = ps;
+      rangeEnd = pe;
+    } else {
+      rangeStart.setDate(rangeStart.getDate() - 7);
+    }
+  } else {
+    rangeStart.setDate(rangeStart.getDate() - days);
+  }
+
+  const cacheKey = isCustom
+    ? `audit:${auth.tenant_id}:${branchKey}:custom:${opts.startDate}:${opts.endDate}`
+    : `audit:${auth.tenant_id}:${branchKey}:${rangeKey}`;
+
+  return withScreenCache(cacheKey, () =>
+    runAsSystem(async () => {
+      const { shops, shopById, shopWhere } = await resolveShopFilter(auth.tenant_id, branchKey);
+
+      const [authLogs, repairEvents, payments, purchaseOrders, pendingApprovals, users] =
+        await Promise.all([
+          prisma.authAuditLog.findMany({
+            where: { tenantId: auth.tenant_id, createdAt: { gte: rangeStart, lte: rangeEnd } },
+            orderBy: { createdAt: "desc" },
+            take: 80,
+          }),
+          prisma.repairTimelineEvent.findMany({
+            where: { createdAt: { gte: rangeStart, lte: rangeEnd } },
+            orderBy: { createdAt: "desc" },
+            take: 80,
             select: {
-              tenantId: true,
-              reference: true,
-              shop: { select: { name: true } },
+              id: true,
+              type: true,
+              description: true,
+              userId: true,
+              createdAt: true,
+              repair: {
+                select: {
+                  tenantId: true,
+                  shopId: true,
+                  reference: true,
+                  shop: { select: { name: true } },
+                },
+              },
             },
-          },
+          }),
+          prisma.payment.findMany({
+            where: { tenantId: auth.tenant_id, createdAt: { gte: rangeStart, lte: rangeEnd }, ...shopWhere },
+            orderBy: { createdAt: "desc" },
+            take: 40,
+            include: {
+              shop: { select: { name: true } },
+              customer: { select: { name: true } },
+            },
+          }),
+          prisma.purchaseOrder.findMany({
+            where: { tenantId: auth.tenant_id, createdAt: { gte: rangeStart, lte: rangeEnd }, ...shopWhere },
+            orderBy: { createdAt: "desc" },
+            take: 30,
+            include: {
+              shop: { select: { name: true } },
+              supplier: { select: { name: true } },
+            },
+          }),
+          prisma.staffRegistrationRequest.count({
+            where: { tenantId: auth.tenant_id, status: "PENDING", ...shopWhere },
+          }),
+          prisma.user.findMany({
+            where: { tenantId: auth.tenant_id },
+            select: {
+              id: true,
+              fullName: true,
+              name: true,
+              role: true,
+              shopId: true,
+            },
+          }),
+        ]);
+
+      const userById = new Map(users.map((u) => [u.id, u]));
+      const activeShopId =
+        branchKey && branchKey !== "All branches"
+          ? shops.find((s) => s.name.toLowerCase() === branchKey.toLowerCase())?.id ?? null
+          : null;
+
+      const entries: Array<{
+        id: string;
+        code: string;
+        time: string;
+        relative: string;
+        event: string;
+        module: string;
+        branch: string;
+        user: string;
+        role: string;
+        record: string;
+        result: "Success" | "Pending" | "Security" | "Declined" | "Failed";
+        source: string;
+        ts: number;
+      }> = [];
+
+      for (const log of authLogs) {
+        const actor = (log.actorId && userById.get(log.actorId)) || (log.userId && userById.get(log.userId)) || null;
+        if (activeShopId && actor?.shopId && actor.shopId !== activeShopId) continue;
+
+        const result: "Success" | "Security" | "Declined" | "Failed" =
+          log.event === "LOGIN_FAILED"
+            ? "Failed"
+            : log.event === "LOGIN_LOCKED"
+              ? "Security"
+              : log.event === "REQUEST_REJECTED"
+                ? "Declined"
+                : "Success";
+
+        const isSecurity =
+          log.event.startsWith("LOGIN_") || log.event.startsWith("PASSWORD_");
+        const actorName = actor?.fullName || actor?.name || (log.actorId ? "Admin" : "System");
+        const actorBranch = (actor?.shopId && shopById.get(actor.shopId)?.name) || "All branches";
+        const source =
+          log.userAgent && /mobile|android|iphone/i.test(log.userAgent) ? "Mobile app" : "Web";
+
+        entries.push({
+          id: `auth-${log.id}`,
+          code: `AUD-${log.id.slice(-6).toUpperCase()}`,
+          time: log.createdAt.toLocaleString("en-GB", {
+            timeZone: "Asia/Colombo",
+            day: "2-digit",
+            month: "short",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          relative: relativeTime(log.createdAt),
+          event: humanizeAuthEvent(log.event),
+          module: isSecurity ? "Security" : "Users",
+          branch: actorBranch,
+          user: actorName,
+          role: formatAuditRoleLabel(actor?.role || (log.actorId ? "ADMIN" : null)),
+          record: "—",
+          result,
+          source,
+          ts: log.createdAt.getTime(),
+        });
+      }
+
+      for (const ev of repairEvents) {
+        if (ev.repair.tenantId !== auth.tenant_id) continue;
+        if (activeShopId && ev.repair.shopId !== activeShopId) continue;
+        const actor = ev.userId ? userById.get(ev.userId) : null;
+
+        entries.push({
+          id: `rep-${ev.id}`,
+          code: `AUD-${ev.id.slice(-6).toUpperCase()}`,
+          time: ev.createdAt.toLocaleString("en-GB", {
+            timeZone: "Asia/Colombo",
+            day: "2-digit",
+            month: "short",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          relative: relativeTime(ev.createdAt),
+          event: ev.description,
+          module: "Repair",
+          branch: ev.repair.shop?.name ?? "Colombo",
+          user: actor?.fullName || actor?.name || "System",
+          role: formatAuditRoleLabel(actor?.role || "TECHNICIAN"),
+          record: ev.repair.reference,
+          result: "Success",
+          source: "Web",
+          ts: ev.createdAt.getTime(),
+        });
+      }
+
+      for (const pay of payments) {
+        const actor = pay.userId ? userById.get(pay.userId) : null;
+        const result: "Success" | "Pending" | "Failed" =
+          pay.status === "COMPLETED" ? "Success" : pay.status === "FAILED" ? "Failed" : "Pending";
+        const ref = pay.transactionReference || pay.id.slice(-8).toUpperCase();
+
+        entries.push({
+          id: `pay-${pay.id}`,
+          code: `AUD-${pay.id.slice(-6).toUpperCase()}`,
+          time: pay.createdAt.toLocaleString("en-GB", {
+            timeZone: "Asia/Colombo",
+            day: "2-digit",
+            month: "short",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          relative: relativeTime(pay.createdAt),
+          event: `${pay.status === "COMPLETED" ? "Payment recorded" : "Payment pending"} · LKR ${Number(pay.amount || 0).toLocaleString("en-US", { minimumFractionDigits: 2 })}`,
+          module: "Sales",
+          branch: pay.shop?.name ?? "Colombo",
+          user: actor?.fullName || actor?.name || "Front desk",
+          role: formatAuditRoleLabel(actor?.role || "FRONT_DESK"),
+          record: ref,
+          result,
+          source: "Web",
+          ts: pay.createdAt.getTime(),
+        });
+      }
+
+      for (const po of purchaseOrders) {
+        const result: "Success" | "Pending" | "Declined" =
+          po.status === "RECEIVED" ? "Success" : po.status === "CANCELLED" ? "Declined" : "Pending";
+
+        entries.push({
+          id: `po-${po.id}`,
+          code: `AUD-${po.id.slice(-6).toUpperCase()}`,
+          time: po.createdAt.toLocaleString("en-GB", {
+            timeZone: "Asia/Colombo",
+            day: "2-digit",
+            month: "short",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          relative: relativeTime(po.createdAt),
+          event: `Purchase order ${po.orderNumber} (${po.status.toLowerCase()})`,
+          module: "Inventory",
+          branch: po.shop?.name ?? "Colombo",
+          user: po.supplier?.name ? `Supplier · ${po.supplier.name}` : "Inventory Staff",
+          role: "Staff",
+          record: po.orderNumber,
+          result,
+          source: "Web",
+          ts: po.createdAt.getTime(),
+        });
+      }
+
+      entries.sort((a, b) => b.ts - a.ts);
+
+      const approvals =
+        authLogs.filter((l) => l.event.includes("REQUEST_")).length +
+        payments.filter((p) => p.status === "PENDING").length;
+      const securityEvents = authLogs.filter(
+        (l) => l.event.startsWith("LOGIN_") || l.event.startsWith("PASSWORD_"),
+      ).length;
+
+      // Build 7-bucket live sparkline from real entries
+      const nowMs = Date.now();
+      const spanMs = Math.max(1, days * 24 * 60 * 60 * 1000);
+      const bucketMs = spanMs / 7;
+      const sparkline = Array.from({ length: 7 }, (_, i) => {
+        const bStart = nowMs - spanMs + i * bucketMs;
+        const bEnd = bStart + bucketMs;
+        return {
+          v: entries.filter((e) => e.ts >= bStart && e.ts < bEnd).length,
+        };
+      });
+
+      return {
+        stats: {
+          totalEvents: entries.length,
+          approvals,
+          pendingApprovals,
+          securityEvents,
+          exports: 0,
         },
-      }),
-    ]);
+        sparkline,
+        entries,
+      };
+    }),
+  );
+}
 
-    const entries: Array<{
-      id: string;
-      time: string;
-      relative: string;
-      event: string;
-      module: string;
-      branch: string;
-      user: string;
-      role: string;
-      record: string;
-      result: "Success" | "Pending" | "Security" | "Declined" | "Failed";
-      source: string;
-      ts: number;
-    }> = [];
+export async function getAuditLogDetailData(auth: ScreenAuthContext, compositeId: string) {
+  return runAsSystem(async () => {
+    const dashIdx = compositeId.indexOf("-");
+    if (dashIdx === -1) return null;
+    const prefix = compositeId.slice(0, dashIdx);
+    const rawId = compositeId.slice(dashIdx + 1);
 
-    for (const log of authLogs) {
+    const listData = await getAuditLogScreenData(auth, { range: "90d" });
+    const idx = listData.entries.findIndex((e) => e.id === compositeId);
+    const prevId = idx > 0 ? listData.entries[idx - 1].id : null;
+    const nextId = idx >= 0 && idx < listData.entries.length - 1 ? listData.entries[idx + 1].id : null;
+    const position = idx >= 0 ? idx + 1 : 1;
+    const total = listData.entries.length;
+
+    if (prefix === "auth") {
+      const log = await prisma.authAuditLog.findUnique({ where: { id: rawId } });
+      if (!log || (log.tenantId && log.tenantId !== auth.tenant_id)) return null;
+
+      const user = log.userId
+        ? await prisma.user.findUnique({
+            where: { id: log.userId },
+            include: { shop: { select: { name: true } } },
+          })
+        : null;
+      const actor = log.actorId
+        ? await prisma.user.findUnique({
+            where: { id: log.actorId },
+            include: { shop: { select: { name: true } } },
+          })
+        : user;
+
+      const relatedLogs = log.userId
+        ? await prisma.authAuditLog.findMany({
+            where: { tenantId: auth.tenant_id, userId: log.userId },
+            orderBy: { createdAt: "desc" },
+            take: 6,
+          })
+        : [];
+
       const result: "Success" | "Security" | "Declined" | "Failed" =
         log.event === "LOGIN_FAILED"
           ? "Failed"
@@ -489,54 +1346,368 @@ export async function getAuditLogScreenData(auth: ScreenAuthContext) {
               ? "Declined"
               : "Success";
 
-      entries.push({
-        id: `auth-${log.id}`,
-        time: log.createdAt.toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }),
+      const isSecurity =
+        log.event.startsWith("LOGIN_") || log.event.startsWith("PASSWORD_");
+      const actorName = actor?.fullName || actor?.name || (log.actorId ? "Admin" : "System");
+      const branch = actor?.shop?.name || "All branches";
+
+      return {
+        id: compositeId,
+        code: `AUD-${log.id.slice(-6).toUpperCase()}`,
+        title: humanizeAuthEvent(log.event),
+        module: isSecurity ? "Security" : "Users",
+        branch,
+        result,
+        source: log.userAgent && /mobile|android|iphone/i.test(log.userAgent) ? "Mobile app" : "Web",
+        time: log.createdAt.toLocaleString("en-GB", {
+          timeZone: "Asia/Colombo",
+          day: "2-digit",
+          month: "short",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
         relative: relativeTime(log.createdAt),
-        event: log.event.replace(/_/g, " "),
-        module: log.event.startsWith("LOGIN") || log.event.startsWith("PASSWORD") ? "Security" : "Users",
-        branch: "All branches",
-        user: log.actorId ? "Admin" : "User",
-        role: log.actorId ? "Admin" : "Staff",
-        record: "—",
+        serverTime: `${formatColomboServerTime(log.createdAt)} (Asia/Colombo)`,
+        reason: log.reason || "System authentication event recorded automatically.",
+        who: {
+          name: actorName,
+          initials: initialsOf(actorName),
+          role: formatAuditRoleLabel(actor?.role || (log.actorId ? "ADMIN" : null)),
+          branch,
+          email: maskEmailShort(actor?.email),
+        },
+        where: isSecurity ? "Security › Authentication" : "Users and roles › Registration",
+        record: {
+          label: user ? user.fullName || user.name || "User account" : "Auth event",
+          code: log.event,
+          href: isSecurity ? "/admin/audit-log" : "/admin/users",
+        },
+        changes: [
+          { field: "Event type", before: null, after: log.event, status: "Added" as const },
+          { field: "Outcome", before: null, after: result, status: "Added" as const },
+          {
+            field: "Affected account",
+            before: null,
+            after: user ? user.fullName || user.name || maskEmailShort(user.email) : "—",
+            status: "Added" as const,
+          },
+          ...(log.reason
+            ? [{ field: "Reason", before: null, after: log.reason, status: "Added" as const }]
+            : []),
+          {
+            field: "Credentials / password hash",
+            before: null,
+            after: null,
+            status: "Changed" as const,
+            hidden: true,
+          },
+        ],
+        details: [
+          { label: "Target user", value: user?.fullName || user?.name || "—" },
+          { label: "Account email", value: maskEmailShort(user?.email) },
+          { label: "Account status", value: user?.status || "—" },
+          { label: "IP address", value: log.ip || "—", mono: true },
+          { label: "Source", value: log.userAgent && /mobile|android|iphone/i.test(log.userAgent) ? "Mobile app" : "Web" },
+          { label: "Branch", value: branch },
+        ],
+        related: relatedLogs.map((rl) => ({
+          id: `auth-${rl.id}`,
+          title: humanizeAuthEvent(rl.event),
+          time: relativeTime(rl.createdAt),
+          isCurrent: rl.id === log.id,
+        })),
+        technical: {
+          rawId: log.id,
+          eventType: log.event,
+          ip: log.ip || "Unavailable",
+          userAgent: log.userAgent || "Unavailable",
+          source: log.userAgent && /mobile|android|iphone/i.test(log.userAgent) ? "Mobile app" : "Web",
+          tenantId: auth.tenant_id,
+        },
+        prevId,
+        nextId,
+        position,
+        total,
+      };
+    }
+
+    if (prefix === "rep") {
+      const ev = await prisma.repairTimelineEvent.findUnique({
+        where: { id: rawId },
+        include: {
+          repair: {
+            include: {
+              shop: { select: { name: true } },
+              customer: { select: { name: true, phone: true } },
+              device: { select: { brand: true, model: true } },
+              technician: { select: { fullName: true, name: true, role: true } },
+              timeline: { orderBy: { createdAt: "desc" }, take: 6 },
+            },
+          },
+        },
+      });
+      if (!ev || ev.repair.tenantId !== auth.tenant_id) return null;
+
+      const actor = ev.userId
+        ? await prisma.user.findUnique({ where: { id: ev.userId }, select: { fullName: true, name: true, role: true, email: true } })
+        : ev.repair.technician;
+      const actorName = actor?.fullName || actor?.name || "System";
+      const branch = ev.repair.shop?.name ?? "Colombo";
+
+      return {
+        id: compositeId,
+        code: `AUD-${ev.id.slice(-6).toUpperCase()}`,
+        title: ev.description,
+        module: "Repair",
+        branch,
+        result: "Success" as const,
+        source: "Web",
+        time: ev.createdAt.toLocaleString("en-GB", {
+          timeZone: "Asia/Colombo",
+          day: "2-digit",
+          month: "short",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        relative: relativeTime(ev.createdAt),
+        serverTime: `${formatColomboServerTime(ev.createdAt)} (Asia/Colombo)`,
+        reason: ev.repair.issue || "Repair workflow update recorded on job timeline.",
+        who: {
+          name: actorName,
+          initials: initialsOf(actorName),
+          role: formatAuditRoleLabel(actor?.role || "TECHNICIAN"),
+          branch,
+          email: maskEmailShort((actor as any)?.email),
+        },
+        where: "Repair › Job detail",
+        record: {
+          label: `Repair job`,
+          code: ev.repair.reference,
+          href: "/admin/repairs",
+        },
+        changes: [
+          { field: "Timeline action", before: null, after: ev.type, status: "Added" as const },
+          { field: "Description", before: null, after: ev.description, status: "Added" as const },
+          { field: "Current job status", before: null, after: ev.repair.status.replace(/_/g, " "), status: "Changed" as const },
+          {
+            field: "Estimated / Final cost",
+            before: ev.repair.estimatedCost != null ? `LKR ${ev.repair.estimatedCost.toLocaleString("en-US")}` : null,
+            after: ev.repair.finalCost != null ? `LKR ${ev.repair.finalCost.toLocaleString("en-US")}` : null,
+            status: "Changed" as const,
+          },
+        ],
+        details: [
+          { label: "Job reference", value: ev.repair.reference, mono: true },
+          { label: "Device", value: `${ev.repair.device.brand} ${ev.repair.device.model}` },
+          { label: "Customer", value: ev.repair.customer.name },
+          { label: "Technician", value: ev.repair.technician?.fullName || ev.repair.technician?.name || "Unassigned" },
+          { label: "Status", value: ev.repair.status.replace(/_/g, " ") },
+          { label: "Branch", value: branch },
+        ],
+        related: ev.repair.timeline.map((t) => ({
+          id: `rep-${t.id}`,
+          title: t.description,
+          time: relativeTime(t.createdAt),
+          isCurrent: t.id === ev.id,
+        })),
+        technical: {
+          rawId: ev.id,
+          eventType: ev.type,
+          ip: "Server internal",
+          userAgent: "SmartGen Web App",
+          source: "Web",
+          tenantId: auth.tenant_id,
+        },
+        prevId,
+        nextId,
+        position,
+        total,
+      };
+    }
+
+    if (prefix === "pay") {
+      const pay = await prisma.payment.findUnique({
+        where: { id: rawId },
+        include: {
+          shop: { select: { name: true } },
+          customer: { select: { name: true, phone: true } },
+          repair: { select: { reference: true } },
+        },
+      });
+      if (!pay || pay.tenantId !== auth.tenant_id) return null;
+
+      const actor = pay.userId
+        ? await prisma.user.findUnique({ where: { id: pay.userId }, select: { fullName: true, name: true, role: true, email: true } })
+        : null;
+      const actorName = actor?.fullName || actor?.name || "Front desk";
+      const branch = pay.shop?.name ?? "Colombo";
+      const ref = pay.transactionReference || pay.id.slice(-8).toUpperCase();
+      const result: "Success" | "Pending" | "Failed" =
+        pay.status === "COMPLETED" ? "Success" : pay.status === "FAILED" ? "Failed" : "Pending";
+
+      return {
+        id: compositeId,
+        code: `AUD-${pay.id.slice(-6).toUpperCase()}`,
+        title: `${pay.status === "COMPLETED" ? "Payment recorded" : "Payment pending"} · ${ref}`,
+        module: "Sales",
+        branch,
         result,
         source: "Web",
-        ts: log.createdAt.getTime(),
-      });
+        time: pay.createdAt.toLocaleString("en-GB", {
+          timeZone: "Asia/Colombo",
+          day: "2-digit",
+          month: "short",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        relative: relativeTime(pay.createdAt),
+        serverTime: `${formatColomboServerTime(pay.createdAt)} (Asia/Colombo)`,
+        reason: pay.notes || "Invoice payment transaction recorded in POS/Sales.",
+        who: {
+          name: actorName,
+          initials: initialsOf(actorName),
+          role: formatAuditRoleLabel(actor?.role || "FRONT_DESK"),
+          branch,
+          email: maskEmailShort(actor?.email),
+        },
+        where: "Sales › Invoice detail",
+        record: {
+          label: "Invoice / Payment",
+          code: ref,
+          href: "/admin/invoices",
+        },
+        changes: [
+          { field: "Reference", before: null, after: ref, status: "Added" as const },
+          {
+            field: "Amount",
+            before: null,
+            after: `LKR ${Number(pay.amount || 0).toLocaleString("en-US", { minimumFractionDigits: 2 })}`,
+            status: "Added" as const,
+          },
+          { field: "Payment method", before: null, after: pay.paymentMethod.replace(/_/g, " "), status: "Added" as const },
+          { field: "Status", before: "PENDING", after: pay.status, status: "Changed" as const },
+        ],
+        details: [
+          { label: "Invoice ref", value: ref, mono: true },
+          { label: "Customer", value: pay.customer?.name || "Walk-in" },
+          { label: "Amount", value: `LKR ${Number(pay.amount || 0).toLocaleString("en-US", { minimumFractionDigits: 2 })}` },
+          { label: "Method", value: pay.paymentMethod.replace(/_/g, " ") },
+          { label: "Linked job", value: pay.repair?.reference || "Standalone sale" },
+          { label: "Status", value: pay.status },
+        ],
+        related: listData.entries
+          .filter((e) => e.module === "Sales")
+          .slice(0, 5)
+          .map((e) => ({
+            id: e.id,
+            title: e.event,
+            time: e.relative,
+            isCurrent: e.id === compositeId,
+          })),
+        technical: {
+          rawId: pay.id,
+          eventType: `PAYMENT_${pay.status}`,
+          ip: "Server internal",
+          userAgent: "SmartGen POS / Web",
+          source: "Web",
+          tenantId: auth.tenant_id,
+        },
+        prevId,
+        nextId,
+        position,
+        total,
+      };
     }
 
-    for (const ev of repairEvents) {
-      if (ev.repair.tenantId !== auth.tenant_id) continue;
-      entries.push({
-        id: `rep-${ev.id}`,
-        time: ev.createdAt.toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }),
-        relative: relativeTime(ev.createdAt),
-        event: ev.description,
-        module: "Repair",
-        branch: ev.repair.shop?.name ?? "Colombo",
-        user: "Technician",
-        role: "Technician",
-        record: ev.repair.reference,
-        result: "Success",
+    if (prefix === "po") {
+      const po = await prisma.purchaseOrder.findUnique({
+        where: { id: rawId },
+        include: {
+          shop: { select: { name: true } },
+          supplier: { select: { name: true, email: true } },
+          items: { select: { partName: true, quantity: true, totalCost: true } },
+        },
+      });
+      if (!po || po.tenantId !== auth.tenant_id) return null;
+
+      const branch = po.shop?.name ?? "Colombo";
+      const result: "Success" | "Pending" | "Declined" =
+        po.status === "RECEIVED" ? "Success" : po.status === "CANCELLED" ? "Declined" : "Pending";
+
+      return {
+        id: compositeId,
+        code: `AUD-${po.id.slice(-6).toUpperCase()}`,
+        title: `Purchase order ${po.orderNumber} (${po.status.toLowerCase()})`,
+        module: "Inventory",
+        branch,
+        result,
         source: "Web",
-        ts: ev.createdAt.getTime(),
-      });
+        time: po.createdAt.toLocaleString("en-GB", {
+          timeZone: "Asia/Colombo",
+          day: "2-digit",
+          month: "short",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        relative: relativeTime(po.createdAt),
+        serverTime: `${formatColomboServerTime(po.createdAt)} (Asia/Colombo)`,
+        reason: po.notes || "Stock replenishment purchase order.",
+        who: {
+          name: po.supplier?.name || "Inventory Staff",
+          initials: initialsOf(po.supplier?.name || "IS"),
+          role: "Staff",
+          branch,
+          email: maskEmailShort(po.supplier?.email),
+        },
+        where: "Inventory › Purchase orders",
+        record: {
+          label: "Purchase order",
+          code: po.orderNumber,
+          href: "/admin/inventory",
+        },
+        changes: [
+          { field: "Order number", before: null, after: po.orderNumber, status: "Added" as const },
+          {
+            field: "Total amount",
+            before: null,
+            after: `LKR ${Number(po.totalAmount || 0).toLocaleString("en-US", { minimumFractionDigits: 2 })}`,
+            status: "Added" as const,
+          },
+          { field: "Order status", before: "DRAFT", after: po.status, status: "Changed" as const },
+        ],
+        details: [
+          { label: "Order number", value: po.orderNumber, mono: true },
+          { label: "Supplier", value: po.supplier?.name || "—" },
+          { label: "Line items", value: `${po.items.length} item(s)` },
+          { label: "Total cost", value: `LKR ${Number(po.totalAmount || 0).toLocaleString("en-US", { minimumFractionDigits: 2 })}` },
+          { label: "Status", value: po.status },
+          { label: "Branch", value: branch },
+        ],
+        related: listData.entries
+          .filter((e) => e.module === "Inventory")
+          .slice(0, 5)
+          .map((e) => ({
+            id: e.id,
+            title: e.event,
+            time: e.relative,
+            isCurrent: e.id === compositeId,
+          })),
+        technical: {
+          rawId: po.id,
+          eventType: `PO_${po.status}`,
+          ip: "Server internal",
+          userAgent: "SmartGen Inventory / Web",
+          source: "Web",
+          tenantId: auth.tenant_id,
+        },
+        prevId,
+        nextId,
+        position,
+        total,
+      };
     }
 
-    entries.sort((a, b) => b.ts - a.ts);
-
-    const approvals = authLogs.filter((l) => l.event.includes("REQUEST_")).length;
-    const securityEvents = authLogs.filter((l) => l.event.startsWith("LOGIN_") || l.event.startsWith("PASSWORD_")).length;
-
-    return {
-      stats: {
-        totalEvents: entries.length,
-        approvals,
-        securityEvents,
-        exports: 0,
-      },
-      entries: entries.slice(0, 50),
-    };
+    return null;
   });
 }
 
@@ -612,21 +1783,41 @@ export async function updateSettingsScreenData(
 
 export async function getReportsScreenData(
   auth: ScreenAuthContext,
-  opts: { branch?: string; range?: string } = {},
+  opts: { branch?: string; range?: string; startDate?: string; endDate?: string; department?: string } = {},
 ) {
   return runAsSystem(async () => {
     const { shops, shopWhere } = await resolveShopFilter(auth.tenant_id, opts.branch);
+    const deptKey = opts.department || "All departments";
+    const isCustom = opts.range === "custom" && opts.startDate && opts.endDate;
     const days = opts.range === "30d" ? 30 : opts.range === "90d" ? 90 : 7;
     const now = new Date();
     const startOfToday = new Date(now);
     startOfToday.setHours(0, 0, 0, 0);
-    const rangeStart = new Date(startOfToday);
-    rangeStart.setDate(rangeStart.getDate() - (days - 1));
+    let rangeStart = new Date(startOfToday);
+    let rangeEnd = new Date(startOfToday);
+    rangeEnd.setDate(rangeEnd.getDate() + 1);
+    if (isCustom) {
+      const ps = new Date(`${opts.startDate}T00:00:00`);
+      const pe = new Date(`${opts.endDate}T23:59:59.999`);
+      if (!Number.isNaN(ps.getTime()) && !Number.isNaN(pe.getTime())) {
+        rangeStart = ps;
+        rangeEnd = pe;
+      } else {
+        rangeStart.setDate(rangeStart.getDate() - 6);
+      }
+    } else {
+      rangeStart.setDate(rangeStart.getDate() - (days - 1));
+    }
 
-    const [payments, repairs, parts, technicians] = await Promise.all([
+    const [rawPayments, repairs, parts, technicians] = await Promise.all([
       prisma.payment.findMany({
-        where: { tenantId: auth.tenant_id, status: "COMPLETED", paymentDate: { gte: rangeStart }, ...shopWhere },
-        select: { shopId: true, amount: true, paymentDate: true },
+        where: {
+          tenantId: auth.tenant_id,
+          status: "COMPLETED",
+          paymentDate: { gte: rangeStart, lte: rangeEnd },
+          ...shopWhere,
+        },
+        select: { shopId: true, repairId: true, amount: true, paymentDate: true },
       }),
       prisma.repair.findMany({
         where: { tenantId: auth.tenant_id, ...shopWhere },
@@ -641,6 +1832,12 @@ export async function getReportsScreenData(
         select: { id: true, fullName: true },
       }),
     ]);
+
+    const payments = rawPayments.filter((p) => {
+      if (deptKey === "Sales") return !p.repairId;
+      if (deptKey === "Repair") return Boolean(p.repairId);
+      return true;
+    });
 
     const doneStatuses = new Set(["DELIVERED", "PAID"]);
     const totalRevenue = payments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
@@ -667,29 +1864,56 @@ export async function getReportsScreenData(
       samples > 0 ? Number((totalMs / samples / (1000 * 60 * 60 * 24)).toFixed(1)) : 2.1;
 
     // Trend buckets
-    const buckets = days === 7 ? 7 : 6;
-    const step = days === 7 ? 1 : Math.ceil(days / buckets);
     const trend: Array<{ label: string; jobs: number; revenue: number }> = [];
-    for (let i = buckets - 1; i >= 0; i--) {
-      const end = new Date(startOfToday);
-      end.setDate(end.getDate() - i * step + 1);
-      const start = new Date(end);
-      start.setDate(start.getDate() - step);
-      const label =
-        days === 7
-          ? start.toLocaleDateString("en-US", { weekday: "short" })
-          : start.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-      const revenue = payments
-        .filter((p) => p.paymentDate >= start && p.paymentDate < end)
-        .reduce((sum, p) => sum + Number(p.amount || 0), 0);
-      const jobs = repairs.filter((r) => r.createdAt >= start && r.createdAt < end).length;
-      trend.push({ label, jobs, revenue });
+    if (isCustom) {
+      const startMs = rangeStart.getTime();
+      const endMs = rangeEnd.getTime();
+      const totalDays = Math.max(1, Math.ceil((endMs - startMs) / (1000 * 60 * 60 * 24)));
+      const buckets = Math.min(7, totalDays);
+      const bucketMs = (endMs - startMs) / buckets;
+      for (let i = 0; i < buckets; i++) {
+        const bStart = new Date(startMs + i * bucketMs);
+        const bEnd = new Date(startMs + (i + 1) * bucketMs);
+        const label = bStart.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+        const revenue = payments
+          .filter((p) => p.paymentDate >= bStart && p.paymentDate <= bEnd)
+          .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+        const jobs = repairs.filter((r) => r.createdAt >= bStart && r.createdAt <= bEnd).length;
+        trend.push({ label, jobs, revenue });
+      }
+    } else {
+      const buckets = days === 7 ? 7 : 6;
+      const step = days === 7 ? 1 : Math.ceil(days / buckets);
+      for (let i = buckets - 1; i >= 0; i--) {
+        const end = new Date(startOfToday);
+        end.setDate(end.getDate() - i * step + 1);
+        const start = new Date(end);
+        start.setDate(start.getDate() - step);
+        const label =
+          days === 7
+            ? start.toLocaleDateString("en-US", { weekday: "short" })
+            : start.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+        const revenue = payments
+          .filter((p) => p.paymentDate >= start && p.paymentDate < end)
+          .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+        const jobs = repairs.filter((r) => r.createdAt >= start && r.createdAt < end).length;
+        trend.push({ label, jobs, revenue });
+      }
     }
 
     // Branch top 3
-    const allPayments = await prisma.payment.findMany({
-      where: { tenantId: auth.tenant_id, status: "COMPLETED", paymentDate: { gte: rangeStart } },
-      select: { shopId: true, amount: true },
+    const rawAllPayments = await prisma.payment.findMany({
+      where: {
+        tenantId: auth.tenant_id,
+        status: "COMPLETED",
+        paymentDate: { gte: rangeStart, lte: rangeEnd },
+      },
+      select: { shopId: true, repairId: true, amount: true },
+    });
+    const allPayments = rawAllPayments.filter((p) => {
+      if (deptKey === "Sales") return !p.repairId;
+      if (deptKey === "Repair") return Boolean(p.repairId);
+      return true;
     });
     const branchTop3 = shops
       .map((s) => ({
@@ -706,6 +1930,8 @@ export async function getReportsScreenData(
       kpis: {
         revenue: totalRevenue,
         jobsCompleted: completedJobs,
+        totalJobs: repairs.length,
+        technicianCount: technicians.length,
         avgTurnaroundDays,
         reworkRate: 2.5,
       },
@@ -718,5 +1944,1076 @@ export async function getReportsScreenData(
       trend,
       branchTop3,
     };
+  });
+}
+
+// ───────────────────────── 8. NOTIFICATIONS ─────────────────────────
+
+export async function getNotificationsData(auth: ScreenAuthContext, opts: { branch?: string } = {}) {
+  return withScreenCache(`notif:${auth.tenant_id}:${opts.branch || "All branches"}`, () =>
+  runAsSystem(async () => {
+    const { shopWhere } = await resolveShopFilter(auth.tenant_id, opts.branch);
+    const now = new Date();
+
+    const [pendingRegs, overdueRepairs, pendingPayments, lowStockParts] = await Promise.all([
+      prisma.staffRegistrationRequest.findMany({
+        where: { tenantId: auth.tenant_id, status: "PENDING", ...shopWhere },
+        orderBy: { submittedAt: "desc" },
+        take: 10,
+        include: {
+          user: { select: { fullName: true } },
+          shop: { select: { name: true } },
+        },
+      }),
+      prisma.repair.findMany({
+        where: {
+          tenantId: auth.tenant_id,
+          status: { in: ["NOT_STARTED", "IN_PROGRESS", "READY_TO_TAKE"] },
+          estimatedCompletionDate: { lt: now },
+          ...shopWhere,
+        },
+        orderBy: { estimatedCompletionDate: "asc" },
+        take: 10,
+        include: {
+          device: { select: { brand: true, model: true } },
+          technician: { select: { fullName: true } },
+          shop: { select: { name: true } },
+        },
+      }),
+      prisma.payment.findMany({
+        where: { tenantId: auth.tenant_id, status: "PENDING", ...shopWhere },
+        orderBy: { paymentDate: "desc" },
+        take: 10,
+        include: {
+          customer: { select: { name: true } },
+          shop: { select: { name: true } },
+        },
+      }),
+      prisma.partsInventory.findMany({
+        where: { tenantId: auth.tenant_id, isActive: true, ...shopWhere },
+        orderBy: { quantityInStock: "asc" },
+        take: 25,
+        include: { shop: { select: { name: true } } },
+      }),
+    ]);
+
+    const items: Array<{
+      id: string;
+      title: string;
+      subtitle: string;
+      meta: string;
+      time: string;
+      branch: string;
+      unread: boolean;
+      variant: "registration" | "online" | "overdue" | "credit";
+      tag: { label: string; tone: "amber" | "teal" | "red" };
+      ts: number;
+    }> = [];
+
+    for (const r of pendingRegs) {
+      const b = r.shop?.name ?? "Colombo";
+      items.push({
+        id: `reg-${r.id}`,
+        title: "New registration request",
+        subtitle: `${r.user?.fullName ?? "Applicant"} wants ${formatRoleLabel(r.role)} at ${b}.`,
+        meta: `Users · ${b}`,
+        time: relativeTime(r.submittedAt),
+        branch: b,
+        unread: true,
+        variant: "registration",
+        tag: { label: "Action needed", tone: "amber" },
+        ts: r.submittedAt.getTime(),
+      });
+    }
+
+    for (const rep of overdueRepairs) {
+      const b = rep.shop?.name ?? "Colombo";
+      const dev = [rep.device?.brand, rep.device?.model].filter(Boolean).join(" ") || "Device";
+      const refDate = rep.estimatedCompletionDate ?? rep.updatedAt;
+      items.push({
+        id: `ovd-${rep.id}`,
+        title: "Job is past its promised date",
+        subtitle: `${rep.reference} · ${dev}${rep.technician?.fullName ? ` · ${rep.technician.fullName}` : ""}.`,
+        meta: `Jobs · ${b}`,
+        time: relativeTime(refDate),
+        branch: b,
+        unread: true,
+        variant: "overdue",
+        tag: { label: "Overdue", tone: "red" },
+        ts: refDate.getTime(),
+      });
+    }
+
+    for (const pay of pendingPayments) {
+      const b = pay.shop?.name ?? "Colombo";
+      const amt = Number(pay.amount || 0).toLocaleString("en-US", { maximumFractionDigits: 0 });
+      items.push({
+        id: `pay-${pay.id}`,
+        title: "Payment waiting for confirmation",
+        subtitle: `${pay.transactionReference || pay.id.slice(-8).toUpperCase()} · LKR ${amt} · ${pay.customer?.name ?? "Walk-in"}.`,
+        meta: `Invoices · ${b}`,
+        time: relativeTime(pay.paymentDate),
+        branch: b,
+        unread: true,
+        variant: "credit",
+        tag: { label: "Action needed", tone: "amber" },
+        ts: pay.paymentDate.getTime(),
+      });
+    }
+
+    for (const part of lowStockParts.filter((p) => p.quantityInStock <= p.minimumStockLevel).slice(0, 6)) {
+      const b = part.shop?.name ?? "Colombo";
+      items.push({
+        id: `stk-${part.id}`,
+        title: part.quantityInStock <= 0 ? "Item out of stock" : "Low-stock alert",
+        subtitle: `${part.partName} · Qty ${part.quantityInStock} (min ${part.minimumStockLevel}).`,
+        meta: `Inventory · ${b}`,
+        time: relativeTime(part.updatedAt),
+        branch: b,
+        unread: part.quantityInStock <= 0,
+        variant: "online",
+        tag: part.quantityInStock <= 0 ? { label: "Out of stock", tone: "red" } : { label: "Low stock", tone: "amber" },
+        ts: part.updatedAt.getTime(),
+      });
+    }
+
+    items.sort((a, b) => b.ts - a.ts);
+    return { items };
+  }));
+}
+
+// ───────────────────────── 9. GLOBAL SEARCH ─────────────────────────
+
+export async function globalSearchData(auth: ScreenAuthContext, opts: { q?: string; branch?: string } = {}) {
+  return runAsSystem(async () => {
+    const { shopWhere, shopById } = await resolveShopFilter(auth.tenant_id, opts.branch);
+    const q = (opts.q ?? "").trim();
+    const take = 12;
+
+    const [repairs, customers, payments, parts, suppliers] = await Promise.all([
+      prisma.repair.findMany({
+        where: {
+          tenantId: auth.tenant_id,
+          ...shopWhere,
+          ...(q
+            ? {
+                OR: [
+                  { reference: { contains: q, mode: "insensitive" } },
+                  { issue: { contains: q, mode: "insensitive" } },
+                ],
+              }
+            : {}),
+        },
+        orderBy: { createdAt: "desc" },
+        take,
+        include: {
+          device: { select: { brand: true, model: true } },
+          customer: { select: { name: true } },
+          shop: { select: { name: true } },
+        },
+      }),
+      prisma.customer.findMany({
+        where: {
+          tenantId: auth.tenant_id,
+          ...shopWhere,
+          ...(q
+            ? {
+                OR: [
+                  { name: { contains: q, mode: "insensitive" } },
+                  { phone: { contains: q, mode: "insensitive" } },
+                  { email: { contains: q, mode: "insensitive" } },
+                ],
+              }
+            : {}),
+        },
+        orderBy: { createdAt: "desc" },
+        take,
+        include: { shop: { select: { name: true } } },
+      }),
+      prisma.payment.findMany({
+        where: {
+          tenantId: auth.tenant_id,
+          ...shopWhere,
+          ...(q
+            ? {
+                OR: [
+                  { transactionReference: { contains: q, mode: "insensitive" } },
+                ],
+              }
+            : {}),
+        },
+        orderBy: { paymentDate: "desc" },
+        take,
+        include: { customer: { select: { name: true } }, shop: { select: { name: true } } },
+      }),
+      prisma.partsInventory.findMany({
+        where: {
+          tenantId: auth.tenant_id,
+          isActive: true,
+          ...shopWhere,
+          ...(q
+            ? {
+                OR: [
+                  { partName: { contains: q, mode: "insensitive" } },
+                  { partNumber: { contains: q, mode: "insensitive" } },
+                  { category: { contains: q, mode: "insensitive" } },
+                ],
+              }
+            : {}),
+        },
+        orderBy: { partName: "asc" },
+        take,
+      }),
+      prisma.supplier.findMany({
+        where: {
+          tenantId: auth.tenant_id,
+          ...shopWhere,
+          ...(q ? { name: { contains: q, mode: "insensitive" } } : {}),
+        },
+        take,
+        include: { shop: { select: { name: true } } },
+      }),
+    ]);
+
+    const results: Array<{
+      id: string;
+      category: "jobs" | "customers" | "invoices" | "items" | "suppliers";
+      title: string;
+      subtitle: string;
+      branch: string;
+      href: string;
+      badge?: { label: string; tone: "teal" | "amber" | "red" };
+    }> = [];
+
+    for (const r of repairs) {
+      results.push({
+        id: `job-${r.id}`,
+        category: "jobs",
+        title: `${r.reference} · ${r.device?.brand ?? ""} ${r.device?.model ?? ""}`.trim(),
+        subtitle: `${r.customer?.name ?? "Customer"} · ${r.issue ?? "Repair job"}`,
+        branch: r.shop?.name ?? "Colombo",
+        href: "/admin/repairs",
+        badge: {
+          label: r.status.replace(/_/g, " "),
+          tone: r.priority === "URGENT" ? "red" : "teal",
+        },
+      });
+    }
+
+    for (const c of customers) {
+      results.push({
+        id: `cust-${c.id}`,
+        category: "customers",
+        title: c.name,
+        subtitle: c.phone || c.email || "Customer",
+        branch: c.shop?.name ?? "Colombo",
+        href: "/admin/repairs/new",
+      });
+    }
+
+    for (const p of payments) {
+      const amt = Number(p.amount || 0).toLocaleString("en-US", { maximumFractionDigits: 0 });
+      results.push({
+        id: `inv-${p.id}`,
+        category: "invoices",
+        title: p.transactionReference || p.id.slice(-8).toUpperCase(),
+        subtitle: `${p.customer?.name ?? "Walk-in"} · LKR ${amt}`,
+        branch: p.shop?.name ?? "Colombo",
+        href: "/admin/invoices",
+        badge: {
+          label: p.status === "COMPLETED" ? "Paid" : "Pending",
+          tone: p.status === "COMPLETED" ? "teal" : "amber",
+        },
+      });
+    }
+
+    for (const part of parts) {
+      results.push({
+        id: `item-${part.id}`,
+        category: "items",
+        title: part.partName,
+        subtitle: `${part.partNumber || "SKU"} · Qty ${part.quantityInStock}`,
+        branch: shopById.get(part.shopId)?.name ?? "Colombo",
+        href: "/admin/inventory",
+        badge:
+          part.quantityInStock <= 0
+            ? { label: "Out", tone: "red" }
+            : part.quantityInStock <= part.minimumStockLevel
+              ? { label: "Low", tone: "amber" }
+              : { label: "In stock", tone: "teal" },
+      });
+    }
+
+    for (const s of suppliers) {
+      results.push({
+        id: `sup-${s.id}`,
+        category: "suppliers",
+        title: s.name,
+        subtitle: s.phone || s.email || s.category || "Supplier",
+        branch: s.shop?.name ?? "Colombo",
+        href: "/admin/inventory",
+      });
+    }
+
+    return { results };
+  });
+}
+
+// ───────────────────────── 10. FINISH SETUP WIZARD ─────────────────────────
+
+export async function getSetupStatusData(auth: ScreenAuthContext) {
+  return runAsSystem(async () => {
+    const [tenant, shops, userCount, invitationCount, settings] = await Promise.all([
+      prisma.tenant.findUnique({ where: { id: auth.tenant_id }, select: { id: true, name: true } }),
+      prisma.shop.findMany({
+        where: { tenantId: auth.tenant_id, isActive: true },
+        orderBy: { createdAt: "asc" },
+        select: { id: true, name: true, shopCode: true, address: true, city: true, phone: true, taxNumber: true },
+      }),
+      prisma.user.count({ where: { tenantId: auth.tenant_id, status: "APPROVED" } }),
+      prisma.invitation.count({ where: { tenantId: auth.tenant_id } }),
+      auth.shop_id
+        ? prisma.shopSettings.findUnique({ where: { tenantId: auth.shop_id } })
+        : null,
+    ]);
+
+    const primaryShop = shops[0] ?? null;
+    const shopSettings =
+      settings ??
+      (primaryShop
+        ? await prisma.shopSettings.findUnique({ where: { tenantId: primaryShop.id } })
+        : null);
+
+    const invoiceCfg = (shopSettings?.invoiceSettings ?? {}) as Record<string, unknown>;
+    const notifCfg = (shopSettings?.notificationPreferences ?? {}) as Record<string, unknown>;
+
+    const branchesDone = shops.length > 0 && Boolean(primaryShop?.address && primaryShop?.phone);
+    const invoiceNumberingDone = Boolean(invoiceCfg.prefix) || Number(shopSettings?.taxRate ?? 0) > 0;
+    const templatesDone = Boolean(invoiceCfg.template) && Boolean(tenant?.name);
+    const teamDone = userCount > 1 || invitationCount > 0;
+    const notificationsDone = Boolean(notifCfg.configured);
+
+    const steps = [
+      {
+        id: "branches",
+        number: 1,
+        title: "Add your branches",
+        description: "Name, address, phone and invoice code for each branch.",
+        minutes: 3,
+        optional: false,
+        done: branchesDone,
+      },
+      {
+        id: "invoice_numbering",
+        number: 2,
+        title: "Set invoice numbering and VAT",
+        description: "Choose the invoice number format and your tax lines.",
+        minutes: 2,
+        optional: false,
+        done: invoiceNumberingDone,
+      },
+      {
+        id: "templates",
+        number: 3,
+        title: "Choose invoice and print templates",
+        description: "Add your logo, company details and paper size.",
+        minutes: 4,
+        optional: false,
+        done: templatesDone,
+      },
+      {
+        id: "team",
+        number: 4,
+        title: "Invite your team",
+        description: "Create invite codes or add users for each role.",
+        minutes: 2,
+        optional: false,
+        done: teamDone,
+      },
+      {
+        id: "notifications",
+        number: 5,
+        title: "Set notification messages",
+        description: "Review the messages customers and staff receive.",
+        minutes: 3,
+        optional: true,
+        done: notificationsDone,
+      },
+    ];
+
+    const completedCount = steps.filter((s) => s.done).length;
+    const remainingMinutes = steps
+      .filter((s) => !s.done)
+      .reduce((sum, s) => sum + s.minutes, 0);
+
+    return {
+      completedCount,
+      totalCount: steps.length,
+      remainingMinutes,
+      steps,
+      data: {
+        companyName: tenant?.name ?? "SmartGen Lanka",
+        branches: shops,
+        invoicePrefix: String(invoiceCfg.prefix ?? "SG-INV-"),
+        taxRate: Number(shopSettings?.taxRate ?? 18),
+        taxNumber: primaryShop?.taxNumber ?? "",
+        template: String(invoiceCfg.template ?? "Classic"),
+        paperSize: String(invoiceCfg.paperSize ?? "A4"),
+        userCount,
+        invitationCount,
+        notifications: {
+          smsJobReceived: notifCfg.smsJobReceived !== false,
+          smsJobReady: notifCfg.smsJobReady !== false,
+          smsInvoicePaid: notifCfg.smsInvoicePaid !== false,
+          adminApprovals: notifCfg.adminApprovals !== false,
+          configured: notificationsDone,
+        },
+      },
+    };
+  });
+}
+
+export async function updateSetupStepData(
+  auth: ScreenAuthContext,
+  payload: {
+    step: "branches" | "invoice_numbering" | "templates" | "team" | "notifications";
+    values: Record<string, any>;
+  },
+) {
+  return runAsSystem(async () => {
+    const shop = await prisma.shop.findFirst({
+      where: { tenantId: auth.tenant_id, ...(auth.shop_id ? { id: auth.shop_id } : {}) },
+      orderBy: { createdAt: "asc" },
+    });
+    if (!shop) throw new Error("No active branch found.");
+
+    const existingSettings = await prisma.shopSettings.findUnique({
+      where: { tenantId: shop.id },
+    });
+    const currentInvoice = (existingSettings?.invoiceSettings ?? {}) as Record<string, unknown>;
+    const currentNotif = (existingSettings?.notificationPreferences ?? {}) as Record<string, unknown>;
+
+    if (payload.step === "branches") {
+      const name = String(payload.values.name ?? "").trim();
+      const address = String(payload.values.address ?? "").trim();
+      const city = String(payload.values.city ?? "").trim();
+      const phone = String(payload.values.phone ?? "").trim();
+      const code = String(payload.values.shopCode ?? "").trim().toUpperCase();
+      if (payload.values.id) {
+        await prisma.shop.update({
+          where: { id: String(payload.values.id) },
+          data: {
+            ...(name ? { name } : {}),
+            ...(address ? { address } : {}),
+            ...(city ? { city } : {}),
+            ...(phone ? { phone } : {}),
+          },
+        });
+      } else if (name && code) {
+        await prisma.shop.upsert({
+          where: { shopCode: code },
+          update: { name, address: address || null, city: city || null, phone: phone || null },
+          create: {
+            tenantId: auth.tenant_id,
+            shopCode: code,
+            name,
+            address: address || null,
+            city: city || null,
+            phone: phone || null,
+            country: "Sri Lanka",
+            subscriptionPlan: "ENTERPRISE",
+            subscriptionStatus: "ACTIVE",
+            isActive: true,
+          },
+        });
+      }
+    } else if (payload.step === "invoice_numbering") {
+      const prefix = String(payload.values.invoicePrefix ?? "SG-INV-").trim();
+      const taxRate = Math.max(0, Number(payload.values.taxRate ?? 0));
+      const taxNumber = String(payload.values.taxNumber ?? "").trim();
+      if (taxNumber) {
+        await prisma.shop.update({ where: { id: shop.id }, data: { taxNumber } });
+      }
+      await prisma.shopSettings.upsert({
+        where: { tenantId: shop.id },
+        update: {
+          taxRate,
+          invoiceSettings: { ...currentInvoice, prefix },
+        },
+        create: {
+          tenantId: shop.id,
+          taxRate,
+          currency: "LKR",
+          timezone: "Asia/Colombo",
+          invoiceSettings: { prefix },
+        },
+      });
+    } else if (payload.step === "templates") {
+      const companyName = String(payload.values.companyName ?? "").trim();
+      const template = String(payload.values.template ?? "Classic");
+      const paperSize = String(payload.values.paperSize ?? "A4");
+      if (companyName) {
+        await prisma.tenant.update({
+          where: { id: auth.tenant_id },
+          data: { name: companyName },
+        });
+      }
+      await prisma.shopSettings.upsert({
+        where: { tenantId: shop.id },
+        update: {
+          invoiceSettings: { ...currentInvoice, template, paperSize },
+        },
+        create: {
+          tenantId: shop.id,
+          currency: "LKR",
+          timezone: "Asia/Colombo",
+          invoiceSettings: { template, paperSize },
+        },
+      });
+    } else if (payload.step === "notifications") {
+      await prisma.shopSettings.upsert({
+        where: { tenantId: shop.id },
+        update: {
+          notificationPreferences: {
+            ...currentNotif,
+            smsJobReceived: Boolean(payload.values.smsJobReceived),
+            smsJobReady: Boolean(payload.values.smsJobReady),
+            smsInvoicePaid: Boolean(payload.values.smsInvoicePaid),
+            adminApprovals: Boolean(payload.values.adminApprovals),
+            configured: true,
+          },
+        },
+        create: {
+          tenantId: shop.id,
+          currency: "LKR",
+          timezone: "Asia/Colombo",
+          notificationPreferences: {
+            smsJobReceived: Boolean(payload.values.smsJobReceived),
+            smsJobReady: Boolean(payload.values.smsJobReady),
+            smsInvoicePaid: Boolean(payload.values.smsInvoicePaid),
+            adminApprovals: Boolean(payload.values.adminApprovals),
+            configured: true,
+          },
+        },
+      });
+    }
+
+    return getSetupStatusData(auth);
+  });
+}
+
+// ───────────────────────── 11. NEEDS YOUR ATTENTION / APPROVALS ─────────────────────────
+
+export async function getApprovalsData(auth: ScreenAuthContext, opts: { branch?: string } = {}) {
+  return runAsSystem(async () => {
+    const { shopWhere } = await resolveShopFilter(auth.tenant_id, opts.branch);
+    const now = new Date();
+
+    const [regs, payments, parts, repairs] = await Promise.all([
+      prisma.staffRegistrationRequest.findMany({
+        where: { tenantId: auth.tenant_id, status: "PENDING", ...shopWhere },
+        orderBy: { submittedAt: "asc" },
+        include: {
+          user: { select: { id: true, fullName: true, email: true, phone: true, isEmailVerified: true } },
+          shop: { select: { name: true, shopCode: true } },
+          approver: { select: { fullName: true } },
+        },
+      }),
+      prisma.payment.findMany({
+        where: { tenantId: auth.tenant_id, status: "PENDING", ...shopWhere },
+        orderBy: { paymentDate: "asc" },
+        include: {
+          customer: { select: { name: true, phone: true } },
+          shop: { select: { name: true } },
+          repair: { select: { reference: true } },
+        },
+      }),
+      prisma.partsInventory.findMany({
+        where: { tenantId: auth.tenant_id, isActive: true, ...shopWhere },
+        orderBy: { quantityInStock: "asc" },
+        include: { shop: { select: { name: true } } },
+      }),
+      prisma.repair.findMany({
+        where: {
+          tenantId: auth.tenant_id,
+          status: { in: ["NOT_STARTED", "IN_PROGRESS", "READY_TO_TAKE"] },
+          estimatedCompletionDate: { lt: now },
+          ...shopWhere,
+        },
+        orderBy: { estimatedCompletionDate: "asc" },
+        include: {
+          customer: { select: { name: true, phone: true } },
+          device: { select: { brand: true, model: true, imei: true } },
+          technician: { select: { fullName: true } },
+          shop: { select: { name: true } },
+        },
+      }),
+    ]);
+
+    const daysSince = (d: Date) => Math.max(0, Math.floor((now.getTime() - d.getTime()) / (1000 * 60 * 60 * 24)));
+
+    const items: Array<{
+      id: string;
+      rawId: string;
+      type: "registration" | "payment" | "stock" | "overdue";
+      title: string;
+      subtitle: string;
+      branch: string;
+      statusLabel: string;
+      waitingDays: number;
+      createdAt: string;
+      badgeTone: "amber" | "teal" | "red";
+      details: Record<string, any>;
+    }> = [];
+
+    for (const r of regs) {
+      const wait = daysSince(r.submittedAt);
+      const b = r.shop?.name ?? "Colombo";
+      items.push({
+        id: `registration-${r.id}`,
+        rawId: r.id,
+        type: "registration",
+        title: r.user?.fullName ?? "Applicant",
+        subtitle: `Wants ${formatRoleLabel(r.role)} · ${b}`,
+        branch: b,
+        statusLabel: wait > 0 ? `Waiting ${wait}d` : "Pending",
+        waitingDays: wait,
+        createdAt: r.submittedAt.toISOString(),
+        badgeTone: "amber",
+        details: {
+          role: formatRoleLabel(r.role),
+          rawRole: r.role,
+          jobTitle: r.jobTitle,
+          employeeId: r.employeeId || "—",
+          manager: r.approver?.fullName || "Branch Admin",
+          email: maskEmailAddress(r.user?.email),
+          phone: r.user?.phone || "—",
+          emailVerified: Boolean(r.user?.isEmailVerified),
+          shopCode: r.shop?.shopCode || "SG-MAIN",
+          noteToAdmin: r.noteToAdmin || "",
+          language: r.preferredLanguage || "English",
+          posEnabled: r.posEnabled,
+        },
+      });
+    }
+
+    for (const p of payments) {
+      const wait = daysSince(p.paymentDate);
+      const b = p.shop?.name ?? "Colombo";
+      const amt = Number(p.amount || 0);
+      items.push({
+        id: `payment-${p.id}`,
+        rawId: p.id,
+        type: "payment",
+        title: `Payment for ${p.transactionReference || p.id.slice(-8).toUpperCase()}`,
+        subtitle: `${p.customer?.name ?? "Walk-in"} · ${b} · LKR ${amt.toLocaleString("en-US")}`,
+        branch: b,
+        statusLabel: wait > 0 ? `Waiting ${wait}d` : "Pending",
+        waitingDays: wait,
+        createdAt: p.paymentDate.toISOString(),
+        badgeTone: "amber",
+        details: {
+          reference: p.transactionReference || p.id.slice(-8).toUpperCase(),
+          customer: p.customer?.name ?? "Walk-in Customer",
+          phone: p.customer?.phone ?? "—",
+          amount: amt,
+          method: p.paymentMethod,
+          repairRef: p.repair?.reference ?? null,
+          notes: p.notes ?? "",
+        },
+      });
+    }
+
+    for (const part of parts.filter((p) => p.quantityInStock <= p.minimumStockLevel)) {
+      const wait = daysSince(part.updatedAt);
+      const b = part.shop?.name ?? "Colombo";
+      items.push({
+        id: `stock-${part.id}`,
+        rawId: part.id,
+        type: "stock",
+        title: `${part.partName} · Qty ${part.quantityInStock}`,
+        subtitle: `${part.supplierName ?? "Supplier"} · ${b} · Min ${part.minimumStockLevel}`,
+        branch: b,
+        statusLabel: part.quantityInStock <= 0 ? "Out of stock" : "Low stock",
+        waitingDays: wait,
+        createdAt: part.updatedAt.toISOString(),
+        badgeTone: part.quantityInStock <= 0 ? "red" : "amber",
+        details: {
+          partName: part.partName,
+          sku: part.partNumber || "—",
+          category: part.category || "Parts",
+          quantity: part.quantityInStock,
+          minimumStockLevel: part.minimumStockLevel,
+          unitCost: Number(part.unitCost || 0),
+          sellingPrice: Number(part.sellingPrice || 0),
+          supplier: part.supplierName || "Default supplier",
+        },
+      });
+    }
+
+    for (const rep of repairs) {
+      const due = rep.estimatedCompletionDate ?? rep.updatedAt;
+      const overdueDays = Math.max(1, daysSince(due));
+      const b = rep.shop?.name ?? "Colombo";
+      const dev = [rep.device?.brand, rep.device?.model].filter(Boolean).join(" ") || "Device";
+      items.push({
+        id: `overdue-${rep.id}`,
+        rawId: rep.id,
+        type: "overdue",
+        title: `${rep.reference} · ${dev}`,
+        subtitle: `${rep.technician?.fullName ?? "Unassigned"} · ${b} · promised ${due.toLocaleDateString("en-GB", { day: "numeric", month: "short" })}`,
+        branch: b,
+        statusLabel: `Overdue ${overdueDays} ${overdueDays === 1 ? "day" : "days"}`,
+        waitingDays: overdueDays,
+        createdAt: due.toISOString(),
+        badgeTone: "red",
+        details: {
+          reference: rep.reference,
+          device: dev,
+          imei: rep.device?.imei ?? "—",
+          customer: rep.customer?.name ?? "Customer",
+          phone: rep.customer?.phone ?? "—",
+          technician: rep.technician?.fullName ?? "Unassigned",
+          issue: rep.issue ?? "General service",
+          status: rep.status,
+          estimatedCost: rep.estimatedCost ?? 0,
+          promisedDate: due.toISOString(),
+        },
+      });
+    }
+
+    const oldestWait = items.length > 0 ? Math.max(...items.map((i) => i.waitingDays)) : 0;
+
+    return {
+      total: items.length,
+      oldestWaitingDays: oldestWait,
+      counts: {
+        all: items.length,
+        registration: items.filter((i) => i.type === "registration").length,
+        payment: items.filter((i) => i.type === "payment").length,
+        stock: items.filter((i) => i.type === "stock").length,
+        overdue: items.filter((i) => i.type === "overdue").length,
+      },
+      items,
+    };
+  });
+}
+
+export async function performApprovalActionData(
+  auth: ScreenAuthContext,
+  payload: { type: "payment" | "stock" | "overdue"; rawId: string; action: string; value?: number },
+) {
+  return runAsSystem(async () => {
+    if (payload.type === "payment") {
+      const nextStatus = payload.action === "confirm" ? "COMPLETED" : "FAILED";
+      await prisma.payment.update({
+        where: { id: payload.rawId },
+        data: { status: nextStatus },
+      });
+      return { success: true, status: nextStatus };
+    }
+    if (payload.type === "stock") {
+      const qtyToAdd = Math.max(1, Number(payload.value ?? 10));
+      await prisma.partsInventory.update({
+        where: { id: payload.rawId },
+        data: { quantityInStock: { increment: qtyToAdd } },
+      });
+      return { success: true, added: qtyToAdd };
+    }
+    if (payload.type === "overdue") {
+      const nextStatus = payload.action === "complete" ? "DELIVERED" : "READY_TO_TAKE";
+      await prisma.repair.update({
+        where: { id: payload.rawId },
+        data: { status: nextStatus },
+      });
+      await prisma.repairTimelineEvent.create({
+        data: {
+          repairId: payload.rawId,
+          type: "STATUS_CHANGE",
+          description: `Marked ${nextStatus.replace(/_/g, " ")} from Approvals`,
+          userId: auth.user_id,
+        },
+      });
+      return { success: true, status: nextStatus };
+    }
+    throw new Error("Unsupported approval action");
+  });
+}
+
+// ───────────────────────── 11. CUSTOMERS ─────────────────────────
+
+export async function getCustomersScreenData(
+  auth: ScreenAuthContext,
+  opts: { branch?: string; range?: string; startDate?: string; endDate?: string } = {},
+) {
+  const branchKey = opts.branch || "All branches";
+  const isCustom = opts.range === "custom" && opts.startDate && opts.endDate;
+  const days = opts.range === "30d" ? 30 : opts.range === "90d" ? 90 : 7;
+
+  const now = new Date();
+  const startOfToday = new Date(now);
+  startOfToday.setHours(0, 0, 0, 0);
+
+  let rangeStart = new Date(startOfToday);
+  let rangeEnd = new Date(startOfToday);
+  rangeEnd.setDate(rangeEnd.getDate() + 1);
+
+  if (isCustom) {
+    const ps = new Date(`${opts.startDate}T00:00:00`);
+    const pe = new Date(`${opts.endDate}T23:59:59.999`);
+    if (!Number.isNaN(ps.getTime()) && !Number.isNaN(pe.getTime())) {
+      rangeStart = ps;
+      rangeEnd = pe;
+    } else {
+      rangeStart.setDate(rangeStart.getDate() - 6);
+    }
+  } else {
+    rangeStart.setDate(rangeStart.getDate() - (days - 1));
+  }
+
+  return runAsSystem(async () => {
+    const { shops, shopById, shopWhere } = await resolveShopFilter(auth.tenant_id, branchKey);
+
+    const customers = await prisma.customer.findMany({
+      where: { tenantId: auth.tenant_id, ...shopWhere },
+      orderBy: { createdAt: "desc" },
+      include: {
+        payments: {
+          select: {
+            id: true,
+            amount: true,
+            status: true,
+            paymentDate: true,
+          },
+        },
+        repairs: {
+          select: { id: true, status: true, createdAt: true },
+        },
+      },
+    });
+
+    let totalPurchasesInRange = 0;
+    let totalCreditRemaining = 0;
+    let repeatCustomers = 0;
+
+    const rows = customers.map((c) => {
+      const completedAll = c.payments.filter((p) => p.status === "COMPLETED");
+      const pendingAll = c.payments.filter((p) => p.status === "PENDING");
+      const completedInRange = completedAll.filter(
+        (p) => p.paymentDate >= rangeStart && p.paymentDate <= rangeEnd,
+      );
+
+      const purchasesInRange = completedInRange.reduce((s, p) => s + Number(p.amount || 0), 0);
+      const totalPurchasesAllTime = completedAll.reduce((s, p) => s + Number(p.amount || 0), 0);
+      const creditRemaining = pendingAll.reduce((s, p) => s + Number(p.amount || 0), 0);
+
+      totalPurchasesInRange += purchasesInRange;
+      totalCreditRemaining += creditRemaining;
+      if (c.payments.length + c.repairs.length >= 2) repeatCustomers++;
+
+      const latestPaymentDate = c.payments.reduce<Date | null>(
+        (max, p) => (!max || p.paymentDate > max ? p.paymentDate : max),
+        null,
+      );
+      const latestRepairDate = c.repairs.reduce<Date | null>(
+        (max, r) => (!max || r.createdAt > max ? r.createdAt : max),
+        null,
+      );
+      const lastActivity =
+        latestPaymentDate && latestRepairDate
+          ? latestPaymentDate > latestRepairDate
+            ? latestPaymentDate
+            : latestRepairDate
+          : latestPaymentDate || latestRepairDate || c.createdAt;
+
+      return {
+        id: c.id,
+        initials: initialsOf(c.name),
+        name: c.name,
+        phone: c.phone || "—",
+        email: c.email || "—",
+        address: c.address || "—",
+        branch: shopById.get(c.shopId)?.name ?? "Colombo",
+        customerType: c.customerType,
+        tier: c.tier,
+        loyaltyPoints: c.loyaltyPoints,
+        purchasesInRange,
+        totalPurchasesAllTime,
+        invoiceCountInRange: completedInRange.length,
+        totalInvoices: c.payments.length,
+        creditRemaining,
+        pendingInvoicesCount: pendingAll.length,
+        repairCount: c.repairs.length,
+        lastActivity: relativeTime(lastActivity),
+      };
+    });
+
+    rows.sort((a, b) => b.purchasesInRange - a.purchasesInRange || b.creditRemaining - a.creditRemaining);
+
+    return {
+      branches: ["All branches", ...shops.map((s) => s.name)],
+      stats: {
+        totalCustomers: rows.length,
+        totalPurchasesInRange,
+        totalCreditRemaining,
+        repeatCustomers,
+      },
+      customers: rows,
+    };
+  });
+}
+
+export async function getCustomerDetailData(
+  auth: ScreenAuthContext,
+  customerId: string,
+  opts: { range?: string; startDate?: string; endDate?: string } = {},
+) {
+  const isCustom = opts.range === "custom" && opts.startDate && opts.endDate;
+  const days = opts.range === "30d" ? 30 : opts.range === "90d" ? 90 : 7;
+
+  const now = new Date();
+  const startOfToday = new Date(now);
+  startOfToday.setHours(0, 0, 0, 0);
+
+  let rangeStart = new Date(startOfToday);
+  let rangeEnd = new Date(startOfToday);
+  rangeEnd.setDate(rangeEnd.getDate() + 1);
+
+  if (isCustom) {
+    const ps = new Date(`${opts.startDate}T00:00:00`);
+    const pe = new Date(`${opts.endDate}T23:59:59.999`);
+    if (!Number.isNaN(ps.getTime()) && !Number.isNaN(pe.getTime())) {
+      rangeStart = ps;
+      rangeEnd = pe;
+    } else {
+      rangeStart.setDate(rangeStart.getDate() - 6);
+    }
+  } else {
+    rangeStart.setDate(rangeStart.getDate() - (days - 1));
+  }
+
+  return runAsSystem(async () => {
+    const customer = await prisma.customer.findUnique({
+      where: { id: customerId },
+      include: {
+        shop: { select: { name: true } },
+        devices: {
+          orderBy: { createdAt: "desc" },
+          select: { id: true, brand: true, model: true, imei: true, serialNo: true },
+        },
+        repairs: {
+          orderBy: { createdAt: "desc" },
+          include: {
+            device: { select: { brand: true, model: true } },
+            shop: { select: { name: true } },
+          },
+        },
+        payments: {
+          orderBy: { paymentDate: "desc" },
+          include: {
+            shop: { select: { name: true } },
+            repair: { select: { reference: true, issue: true } },
+          },
+        },
+      },
+    });
+
+    if (!customer || customer.tenantId !== auth.tenant_id) return null;
+
+    const completedAll = customer.payments.filter((p) => p.status === "COMPLETED");
+    const pendingAll = customer.payments.filter((p) => p.status === "PENDING");
+    const completedInRange = completedAll.filter(
+      (p) => p.paymentDate >= rangeStart && p.paymentDate <= rangeEnd,
+    );
+
+    const purchasesInRange = completedInRange.reduce((s, p) => s + Number(p.amount || 0), 0);
+    const totalPurchasesAllTime = completedAll.reduce((s, p) => s + Number(p.amount || 0), 0);
+    const creditRemaining = pendingAll.reduce((s, p) => s + Number(p.amount || 0), 0);
+
+    return {
+      customer: {
+        id: customer.id,
+        initials: initialsOf(customer.name),
+        name: customer.name,
+        phone: customer.phone || "—",
+        email: customer.email || "—",
+        address: customer.address || "—",
+        branch: customer.shop?.name ?? "Colombo",
+        customerType: customer.customerType,
+        tier: customer.tier,
+        loyaltyPoints: customer.loyaltyPoints,
+        createdAt: customer.createdAt.toISOString(),
+      },
+      kpis: {
+        purchasesInRange,
+        invoicesInRangeCount: completedInRange.length,
+        totalPurchasesAllTime,
+        creditRemaining,
+        pendingInvoicesCount: pendingAll.length,
+        totalInvoices: customer.payments.length,
+        repairCount: customer.repairs.length,
+        deviceCount: customer.devices.length,
+      },
+      invoices: customer.payments.map((p) => ({
+        id: p.id,
+        reference: p.transactionReference || p.id.slice(-8).toUpperCase(),
+        amount: Number(p.amount || 0),
+        status: p.status,
+        method: p.paymentMethod,
+        bankName: detectBankName(p.notes, p.transactionReference, p.paymentMethod),
+        paymentType: p.paymentType,
+        branch: p.shop?.name ?? customer.shop?.name ?? "Colombo",
+        repairRef: p.repair?.reference ?? null,
+        repairIssue: p.repair?.issue ?? null,
+        notes: p.notes || "",
+        date: p.paymentDate.toISOString(),
+        inSelectedRange: p.paymentDate >= rangeStart && p.paymentDate <= rangeEnd,
+      })),
+      repairs: customer.repairs.map((r) => ({
+        id: r.id,
+        reference: r.reference,
+        device: `${r.device.brand} ${r.device.model}`,
+        issue: r.issue || "Repair job",
+        status: r.status,
+        branch: r.shop?.name ?? "Colombo",
+        estimatedCost: r.estimatedCost ?? 0,
+        finalCost: r.finalCost ?? null,
+        createdAt: r.createdAt.toISOString(),
+      })),
+      devices: customer.devices,
+    };
+  });
+}
+
+export async function createCustomerScreenData(
+  auth: ScreenAuthContext,
+  payload: { name: string; phone?: string; email?: string; address?: string; branch?: string; customerType?: "INDIVIDUAL" | "BUSINESS" },
+) {
+  if (!payload.name?.trim()) {
+    throw new Error("Customer name is required");
+  }
+  return runAsSystem(async () => {
+    const { shops } = await resolveShopFilter(auth.tenant_id, payload.branch);
+    const targetShop =
+      (payload.branch && payload.branch !== "All branches"
+        ? shops.find((s) => s.name.toLowerCase() === payload.branch!.toLowerCase())
+        : null) ||
+      (auth.shop_id ? shops.find((s) => s.id === auth.shop_id) : null) ||
+      shops[0];
+    if (!targetShop) throw new Error("No active branch found");
+
+    const created = await prisma.customer.create({
+      data: {
+        tenantId: auth.tenant_id,
+        shopId: targetShop.id,
+        name: payload.name.trim(),
+        phone: payload.phone?.trim() || null,
+        email: payload.email?.trim() || null,
+        address: payload.address?.trim() || null,
+        customerType: payload.customerType === "BUSINESS" ? "BUSINESS" : "INDIVIDUAL",
+      },
+      select: { id: true, name: true },
+    });
+    return created;
   });
 }

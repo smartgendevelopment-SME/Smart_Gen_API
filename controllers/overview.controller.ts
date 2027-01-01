@@ -11,6 +11,8 @@ export async function getOverview(req: AuthRequest, res: Response) {
   try {
     const range = typeof req.query.range === "string" ? req.query.range : "7d";
     const branch = typeof req.query.branch === "string" ? req.query.branch : "All branches";
+    const startDate = typeof req.query.startDate === "string" ? req.query.startDate : undefined;
+    const endDate = typeof req.query.endDate === "string" ? req.query.endDate : undefined;
 
     const data = await getOverviewDashboard(
       {
@@ -19,7 +21,7 @@ export async function getOverview(req: AuthRequest, res: Response) {
         shop_id: req.user.shopId ?? undefined,
         role: req.user.role,
       },
-      { range, branch },
+      { range, branch, startDate, endDate },
     );
 
     return res.status(200).json({ success: true, data });

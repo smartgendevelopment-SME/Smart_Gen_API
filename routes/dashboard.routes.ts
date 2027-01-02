@@ -6,12 +6,16 @@ import {
   getApprovals,
   getAuditLogDetail,
   getAuditLogScreen,
+  getCreditInvoices,
   getCustomerDetail,
   getCustomersScreen,
   getGlobalSearch,
   getInventoryScreen,
   getNotifications,
+  getPaymentMethodsDetail,
+  patchUpdateInvoice,
   getRepairsScreen,
+  getReportDetail,
   getReportsScreen,
   getSalesCustomers,
   getSalesScreen,
@@ -21,6 +25,7 @@ import {
   performApprovalAction,
   postCreateCustomerScreen,
   postPosCheckout,
+  postRecordCreditPayment,
   updateSettingsScreen,
   updateSetupStep,
 } from "@/controllers/adminScreens.controller";
@@ -33,9 +38,14 @@ router.get("/search", authorizeRoles("ADMIN", "MANAGER", "TECHNICIAN", "FRONT_DE
 router.get("/sales", authorizeRoles("ADMIN", "MANAGER", "FRONT_DESK"), getSalesScreen);
 router.get("/sales/customers", authorizeRoles("ADMIN", "MANAGER", "FRONT_DESK"), getSalesCustomers);
 router.post("/sales/checkout", authorizeRoles("ADMIN", "MANAGER", "FRONT_DESK"), postPosCheckout);
+router.get("/sales/credits", authorizeRoles("ADMIN", "MANAGER", "FRONT_DESK"), getCreditInvoices);
+router.post("/sales/record-payment", authorizeRoles("ADMIN", "MANAGER", "FRONT_DESK"), postRecordCreditPayment);
+router.get("/sales/payment-methods", authorizeRoles("ADMIN", "MANAGER", "FRONT_DESK"), getPaymentMethodsDetail);
+router.patch("/sales/invoices/:id", authorizeRoles("ADMIN", "MANAGER", "FRONT_DESK"), patchUpdateInvoice);
 router.get("/repairs", authorizeRoles("ADMIN", "MANAGER", "TECHNICIAN", "FRONT_DESK"), getRepairsScreen);
 router.get("/inventory", authorizeRoles("ADMIN", "MANAGER", "TECHNICIAN", "FRONT_DESK"), getInventoryScreen);
 router.get("/reports-summary", authorizeRoles("ADMIN", "MANAGER"), getReportsScreen);
+router.get("/reports/:slug", authorizeRoles("ADMIN", "MANAGER"), getReportDetail);
 router.get("/customers", authorizeRoles("ADMIN", "MANAGER", "FRONT_DESK"), getCustomersScreen);
 router.post("/customers", authorizeRoles("ADMIN", "MANAGER", "FRONT_DESK"), postCreateCustomerScreen);
 router.get("/customers/:id", authorizeRoles("ADMIN", "MANAGER", "FRONT_DESK"), getCustomerDetail);

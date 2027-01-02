@@ -10,8 +10,42 @@ import helmet from "helmet";
 
 const app: Application = express();
 
-// set security HTTP headers
+if (process.env.NODE_ENV === "production") {
+  app.set("trust proxy", 1);
+}
 
+const allowedOrigins = Array.from(
+  new Set(
+    [
+      ...(process.env.CORS_ORIGIN?.split(",") ?? []),
+      process.env.FRONTEND_URL ?? "",
+      process.env.APP_URL ?? "",
+      "https://smartgen-mu.vercel.app",
+      "http://localhost:3000",
+    ]
+      .map((o) => o.trim().replace(/\/+$/, ""))
+      .filter(Boolean),
+  ),
+);
+
+const corsOptions: cors.CorsOptions = {
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true);
+    const clean = origin.trim().replace(/\/+$/, "");
+    if (allowedOrigins.includes(clean) || /^https:\/\/smartgen[a-z0-9-]*\.vercel\.app$/i.test(clean)) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "Idempotency-Key"],
+};
+
+app.use(cors(corsOptions));
+app.options("/{*splat}", cors(corsOptions));
+
+// set security HTTP headers
 app.use(
   express.json({
     limit: "5mb",
@@ -34,25 +68,7 @@ app.use(
 app.use(cookieParser());
 app.use(httpLoggerMiddleware);
 app.use(helmet());
-const allowedOrigins = Array.from(
-  new Set(
-    [
-      ...(process.env.CORS_ORIGIN?.split(",") ?? []),
-      process.env.FRONTEND_URL ?? "",
-    ]
-      .map((o) => o.trim().replace(/\/+$/, ""))
-      .filter(Boolean),
-  ),
-);
-
-app.use(cors({
-  origin: allowedOrigins.length > 0 ? allowedOrigins : true,
-  credentials: true,
-}));
 app.use(compression({ threshold: 2048 }));
-if (process.env.NODE_ENV === "production") {
-  app.set("trust proxy", 1);
-}
 
 
 app.get("/health", (_req: Request, res: Response) => {

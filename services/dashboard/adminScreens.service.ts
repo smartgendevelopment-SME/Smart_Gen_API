@@ -1954,12 +1954,22 @@ export async function getNotificationsData(auth: ScreenAuthContext, opts: { bran
   runAsSystem(async () => {
     const { shopWhere } = await resolveShopFilter(auth.tenant_id, opts.branch);
     const now = new Date();
+    const ninetyDaysAgo = new Date(now);
+    ninetyDaysAgo.setDate(ninetyDaysAgo.getDate() - 90);
 
-    const [pendingRegs, overdueRepairs, pendingPayments, lowStockParts] = await Promise.all([
+    const [
+      pendingRegs,
+      overdueRepairs,
+      pendingPayments,
+      lowStockParts,
+      completedRepairs,
+      recentPayments,
+      recentTransfers,
+    ] = await Promise.all([
       prisma.staffRegistrationRequest.findMany({
         where: { tenantId: auth.tenant_id, status: "PENDING", ...shopWhere },
         orderBy: { submittedAt: "desc" },
-        take: 10,
+        take: 15,
         include: {
           user: { select: { fullName: true } },
           shop: { select: { name: true } },
@@ -1973,7 +1983,7 @@ export async function getNotificationsData(auth: ScreenAuthContext, opts: { bran
           ...shopWhere,
         },
         orderBy: { estimatedCompletionDate: "asc" },
-        take: 10,
+        take: 15,
         include: {
           device: { select: { brand: true, model: true } },
           technician: { select: { fullName: true } },
@@ -1983,7 +1993,7 @@ export async function getNotificationsData(auth: ScreenAuthContext, opts: { bran
       prisma.payment.findMany({
         where: { tenantId: auth.tenant_id, status: "PENDING", ...shopWhere },
         orderBy: { paymentDate: "desc" },
-        take: 10,
+        take: 15,
         include: {
           customer: { select: { name: true } },
           shop: { select: { name: true } },
@@ -1995,6 +2005,46 @@ export async function getNotificationsData(auth: ScreenAuthContext, opts: { bran
         take: 25,
         include: { shop: { select: { name: true } } },
       }),
+      prisma.repair.findMany({
+        where: {
+          tenantId: auth.tenant_id,
+          status: { in: ["DELIVERED", "PAID", "READY_TO_TAKE"] },
+          updatedAt: { gte: ninetyDaysAgo },
+          ...shopWhere,
+        },
+        orderBy: { updatedAt: "desc" },
+        take: 10,
+        include: {
+          technician: { select: { fullName: true } },
+          shop: { select: { name: true } },
+        },
+      }),
+      prisma.payment.findMany({
+        where: {
+          tenantId: auth.tenant_id,
+          status: "COMPLETED",
+          paymentDate: { gte: ninetyDaysAgo },
+          ...shopWhere,
+        },
+        orderBy: { paymentDate: "desc" },
+        take: 10,
+        include: {
+          shop: { select: { name: true } },
+        },
+      }),
+      prisma.purchaseOrder.findMany({
+        where: {
+          tenantId: auth.tenant_id,
+          createdAt: { gte: ninetyDaysAgo },
+          ...shopWhere,
+        },
+        orderBy: { createdAt: "desc" },
+        take: 8,
+        include: {
+          shop: { select: { name: true } },
+          supplier: { select: { name: true } },
+        },
+      }),
     ]);
 
     const items: Array<{
@@ -2005,8 +2055,10 @@ export async function getNotificationsData(auth: ScreenAuthContext, opts: { bran
       time: string;
       branch: string;
       unread: boolean;
-      variant: "registration" | "online" | "overdue" | "credit";
-      tag: { label: string; tone: "amber" | "teal" | "red" };
+      variant: "registration" | "online" | "overdue" | "credit" | "job" | "stock" | "transfer";
+      category: "Approvals" | "Jobs" | "Stock" | "Payments";
+      href: string;
+      tag: { label: string; tone: "amber" | "teal" | "red" | "slate" };
       ts: number;
     }> = [];
 
@@ -2021,6 +2073,8 @@ export async function getNotificationsData(auth: ScreenAuthContext, opts: { bran
         branch: b,
         unread: true,
         variant: "registration",
+        category: "Approvals",
+        href: `/admin/approvals`,
         tag: { label: "Action needed", tone: "amber" },
         ts: r.submittedAt.getTime(),
       });
@@ -2039,6 +2093,8 @@ export async function getNotificationsData(auth: ScreenAuthContext, opts: { bran
         branch: b,
         unread: true,
         variant: "overdue",
+        category: "Jobs",
+        href: `/admin/approvals?tab=overdue`,
         tag: { label: "Overdue", tone: "red" },
         ts: refDate.getTime(),
       });
@@ -2056,24 +2112,83 @@ export async function getNotificationsData(auth: ScreenAuthContext, opts: { bran
         branch: b,
         unread: true,
         variant: "credit",
+        category: "Approvals",
+        href: `/admin/approvals?tab=payment`,
         tag: { label: "Action needed", tone: "amber" },
         ts: pay.paymentDate.getTime(),
       });
     }
 
-    for (const part of lowStockParts.filter((p) => p.quantityInStock <= p.minimumStockLevel).slice(0, 6)) {
+    for (const part of lowStockParts.filter((p) => p.quantityInStock <= p.minimumStockLevel).slice(0, 8)) {
       const b = part.shop?.name ?? "Colombo";
       items.push({
         id: `stk-${part.id}`,
-        title: part.quantityInStock <= 0 ? "Item out of stock" : "Low-stock alert",
-        subtitle: `${part.partName} · Qty ${part.quantityInStock} (min ${part.minimumStockLevel}).`,
+        title: part.quantityInStock <= 0 ? "Item out of stock" : "Low stock",
+        subtitle: `${part.partName} is ${part.quantityInStock <= 0 ? "out of stock" : `below reorder level (${part.quantityInStock}/${part.minimumStockLevel})`} at ${b}.`,
         meta: `Inventory · ${b}`,
         time: relativeTime(part.updatedAt),
         branch: b,
         unread: part.quantityInStock <= 0,
-        variant: "online",
+        variant: "stock",
+        category: "Stock",
+        href: `/admin/inventory`,
         tag: part.quantityInStock <= 0 ? { label: "Out of stock", tone: "red" } : { label: "Low stock", tone: "amber" },
         ts: part.updatedAt.getTime(),
+      });
+    }
+
+    for (const rep of completedRepairs) {
+      const b = rep.shop?.name ?? "Colombo";
+      items.push({
+        id: `job-${rep.id}`,
+        title: rep.status === "READY_TO_TAKE" ? "Job ready for pickup" : "Job completed",
+        subtitle: `${rep.reference} was marked ${rep.status.replace(/_/g, " ").toLowerCase()}${rep.technician?.fullName ? ` by ${rep.technician.fullName}` : ""}.`,
+        meta: `Jobs · ${b}`,
+        time: relativeTime(rep.updatedAt),
+        branch: b,
+        unread: false,
+        variant: "job",
+        category: "Jobs",
+        href: `/admin/repairs`,
+        tag: { label: "Handled", tone: "slate" },
+        ts: rep.updatedAt.getTime(),
+      });
+    }
+
+    for (const pay of recentPayments) {
+      const b = pay.shop?.name ?? "Colombo";
+      const amt = Number(pay.amount || 0).toLocaleString("en-US", { maximumFractionDigits: 0 });
+      items.push({
+        id: `rec-${pay.id}`,
+        title: "Payment recorded",
+        subtitle: `${pay.transactionReference || pay.id.slice(-8).toUpperCase()} · LKR ${amt} · ${pay.paymentMethod.replace(/_/g, " ")}.`,
+        meta: `Invoices · ${b}`,
+        time: relativeTime(pay.paymentDate),
+        branch: b,
+        unread: false,
+        variant: "credit",
+        category: "Payments",
+        href: `/admin/invoices`,
+        tag: { label: "Paid", tone: "teal" },
+        ts: pay.paymentDate.getTime(),
+      });
+    }
+
+    for (const po of recentTransfers) {
+      const b = po.shop?.name ?? "Colombo";
+      items.push({
+        id: `po-${po.id}`,
+        title: po.status === "SENT" ? "Stock order in transit" : `Purchase order ${po.status.toLowerCase()}`,
+        subtitle: `${po.orderNumber} from ${po.supplier?.name ?? "Supplier"} to ${b}.`,
+        meta: `Transfers · ${b}`,
+        time: relativeTime(po.createdAt),
+        branch: b,
+        unread: false,
+        variant: "transfer",
+        category: "Stock",
+        href: `/admin/inventory`,
+        tag: { label: po.status, tone: po.status === "SENT" ? "amber" : "slate" },
+        ts: po.createdAt.getTime(),
       });
     }
 

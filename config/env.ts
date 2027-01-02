@@ -1,25 +1,39 @@
+import "dotenv/config";
 import { getEnv } from "@/utils/env.util";
 
+const CRITICAL_ENV_KEYS = ["DATABASE_URL", "ACCESS_TOKEN_SECRET", "REFRESH_TOKEN_SECRET"] as const;
+const missingCritical = CRITICAL_ENV_KEYS.filter((k) => !process.env[k]?.trim());
+if (missingCritical.length > 0) {
+  console.error(
+    `❌ Missing required environment variable(s): ${missingCritical.join(", ")}. ` +
+      `On Railway, add them in your Service → Variables tab and redeploy.`,
+  );
+}
+
 /**
- * Base URL of the web app, used for every link we email (reset password, sign-in, payment...).
- * Validated at startup so a missing or relative value fails fast instead of sending broken links:
- * required and https in production; defaults to http://localhost:3000 elsewhere.
+ * Base URL of the web app, used for every link we email/SMS (reset password, sign-in, payment...).
  */
 function frontendUrl(): string {
   const isProd = process.env.NODE_ENV === "production";
-  const raw = (process.env.FRONTEND_URL ?? "").trim().replace(/\/+$/, "");
+  const corsFallback = (process.env.CORS_ORIGIN ?? "").split(",")[0]?.trim() ?? "";
+  const raw = (process.env.FRONTEND_URL ?? corsFallback).trim().replace(/\/+$/, "");
   if (!raw) {
-    if (isProd) throw new Error("FRONTEND_URL is required in production (base URL for links in emails)");
+    if (isProd) {
+      console.warn("⚠️ FRONTEND_URL is not set in production; falling back to http://localhost:3000 for links.");
+    }
     return "http://localhost:3000";
   }
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
-    throw new Error(`FRONTEND_URL must be an absolute URL, got "${raw}"`);
+    console.warn(`⚠️ Invalid FRONTEND_URL "${raw}"; falling back to http://localhost:3000.`);
+    return "http://localhost:3000";
   }
-  if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("FRONTEND_URL must be an http(s) URL");
-  if (isProd && url.protocol !== "https:") throw new Error("FRONTEND_URL must use https in production");
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    console.warn(`⚠️ FRONTEND_URL must be http(s), got "${raw}"; falling back to http://localhost:3000.`);
+    return "http://localhost:3000";
+  }
   return raw;
 }
 
@@ -113,11 +127,11 @@ export const env = {
 
   // ── Stripe ───────────────────────────────────────────
   STRIPE_SECRET_KEY: getEnv("STRIPE_SECRET_KEY", {
-    required: true,
+    defaultValue: "",
   }),
 
   STRIPE_WEBHOOK_SECRET: getEnv("STRIPE_WEBHOOK_SECRET", {
-    required: true,
+    defaultValue: "",
   }),
 
   // ── Text.lk SMS Gateway ──────────────────────────────

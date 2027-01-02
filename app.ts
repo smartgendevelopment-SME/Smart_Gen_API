@@ -34,8 +34,19 @@ app.use(
 app.use(cookieParser());
 app.use(httpLoggerMiddleware);
 app.use(helmet());
+const allowedOrigins = Array.from(
+  new Set(
+    [
+      ...(process.env.CORS_ORIGIN?.split(",") ?? []),
+      process.env.FRONTEND_URL ?? "",
+    ]
+      .map((o) => o.trim().replace(/\/+$/, ""))
+      .filter(Boolean),
+  ),
+);
+
 app.use(cors({
-  origin: process.env.CORS_ORIGIN?.split(",") ?? [],
+  origin: allowedOrigins.length > 0 ? allowedOrigins : true,
   credentials: true,
 }));
 app.use(compression({ threshold: 2048 }));
@@ -43,6 +54,10 @@ if (process.env.NODE_ENV === "production") {
   app.set("trust proxy", 1);
 }
 
+
+app.get("/health", (_req: Request, res: Response) => {
+  res.status(200).json({ status: "ok" });
+});
 
 app.use("/api", router);
 app.use("/v1/api", router);

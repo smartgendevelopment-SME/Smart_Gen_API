@@ -565,19 +565,33 @@ export async function createPosCheckoutSale(
       let resolvedCustomerName = payload.customerName || "Walk-in Customer";
       let resolvedCustomerPhone = payload.customerPhone || "";
 
-      if (!resolvedCustomerId && payload.customerName?.trim() && payload.customerName.trim() !== "Walk-in Customer") {
-        const createdCust = await tx.customer.create({
-          data: {
-            tenantId: auth.tenant_id,
-            shopId: targetShop.id,
-            name: payload.customerName.trim(),
-            phone: payload.customerPhone?.trim() || null,
-          },
-          select: { id: true, name: true, phone: true },
-        });
-        resolvedCustomerId = createdCust.id;
-        resolvedCustomerName = createdCust.name;
-        resolvedCustomerPhone = createdCust.phone || "";
+      if (!resolvedCustomerId && payload.customerName?.trim() && payload.customerName.trim() !== "Walk-in Customer" && payload.customerName.trim() !== "Walk-in customer") {
+        const cleanName = payload.customerName.trim();
+        const cleanPhone = payload.customerPhone?.trim() || null;
+        const existingCust = cleanPhone
+          ? await tx.customer.findFirst({
+              where: { tenantId: auth.tenant_id, phone: cleanPhone },
+              select: { id: true, name: true, phone: true },
+            })
+          : null;
+        if (existingCust) {
+          resolvedCustomerId = existingCust.id;
+          resolvedCustomerName = existingCust.name;
+          resolvedCustomerPhone = existingCust.phone || "";
+        } else {
+          const createdCust = await tx.customer.create({
+            data: {
+              tenantId: auth.tenant_id,
+              shopId: targetShop.id,
+              name: cleanName,
+              phone: cleanPhone,
+            },
+            select: { id: true, name: true, phone: true },
+          });
+          resolvedCustomerId = createdCust.id;
+          resolvedCustomerName = createdCust.name;
+          resolvedCustomerPhone = createdCust.phone || "";
+        }
       }
 
       // Decrement inventory stock for each real part
@@ -597,25 +611,35 @@ export async function createPosCheckoutSale(
         }
       }
 
-      const totalPaid = payload.payments.reduce((s, p) => s + Number(p.amount || 0), 0);
-      const changeGiven = Math.max(0, totalPaid - payload.total);
+      const totalPaid = Number(
+        payload.payments.reduce((s, p) => s + Number(p.amount || 0), 0).toFixed(2),
+      );
+      const changeGiven = Number(Math.max(0, totalPaid - payload.total).toFixed(2));
+      const creditBalance = Number(Math.max(0, payload.total - totalPaid).toFixed(2));
 
-      // Create payment record(s) — split payments create one row per method so bank/method breakdown stays exact
+      if (creditBalance > 0.01 && !resolvedCustomerId) {
+        throw new Error("Customer name/account is required when leaving a credit balance");
+      }
+
+      // Create COMPLETED payment record(s) for the actual paid amount(s)
       const createdPayments = [];
       for (let idx = 0; idx < payload.payments.length; idx++) {
         const leg = payload.payments[idx];
-        // For CASH leg, record net cash applied toward invoice (after change) if totalPaid > total
         const appliedAmount =
           leg.method === "CASH" && changeGiven > 0
             ? Math.max(0, Number(leg.amount) - changeGiven)
             : Number(leg.amount);
-        const legRef = payload.payments.length === 1 ? baseRef : `${baseRef}-${idx + 1}`;
+        const legRef =
+          payload.payments.length === 1 && creditBalance <= 0.01
+            ? baseRef
+            : `${baseRef}-${idx + 1}`;
         const bankTag =
           leg.method !== "CASH" && leg.bankName
             ? `Bank: ${leg.bankName}${leg.referenceLast4 ? ` (${leg.referenceLast4})` : ""}`
             : "";
         const combinedNotes = [
           bankTag,
+          creditBalance > 0.01 ? `Partial payment (Credit LKR ${creditBalance.toFixed(2)})` : "",
           payload.notes?.trim() || "",
           `POS ${payload.items.length} item(s)`,
         ]
@@ -629,7 +653,8 @@ export async function createPosCheckoutSale(
             repairId: payload.repairId || null,
             customerId: resolvedCustomerId,
             paymentMethod: leg.method,
-            paymentType: payload.payments.length > 1 ? "PARTIAL" : "FULL",
+            paymentType:
+              creditBalance > 0.01 || payload.payments.length > 1 ? "PARTIAL" : "FULL",
             amount: appliedAmount,
             transactionReference: legRef,
             status: "COMPLETED",
@@ -647,6 +672,31 @@ export async function createPosCheckoutSale(
           applied: Number(pay.amount),
           bankName: leg.bankName || null,
           referenceLast4: leg.referenceLast4 || null,
+        });
+      }
+
+      // If partial payment, record the remaining balance as a PENDING credit invoice tied to the customer
+      if (creditBalance > 0.01) {
+        await tx.payment.create({
+          data: {
+            tenantId: auth.tenant_id,
+            shopId: targetShop.id,
+            repairId: payload.repairId || null,
+            customerId: resolvedCustomerId,
+            paymentMethod: payload.payments[0]?.method || "CASH",
+            paymentType: "PARTIAL",
+            amount: creditBalance,
+            transactionReference: `${baseRef}-CREDIT`,
+            status: "PENDING",
+            paymentDate: now,
+            userId: auth.user_id,
+            notes: [
+              `Credit balance from ${baseRef} (Paid LKR ${totalPaid.toFixed(2)} of LKR ${payload.total.toFixed(2)})`,
+              payload.notes?.trim() || "",
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          },
         });
       }
 
@@ -670,6 +720,7 @@ export async function createPosCheckoutSale(
         total: payload.total,
         totalPaid,
         changeGiven,
+        creditBalance,
         notes: payload.notes || "",
         payments: createdPayments,
       };

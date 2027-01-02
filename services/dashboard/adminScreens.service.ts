@@ -95,6 +95,26 @@ function detectBankName(notes?: string | null, ref?: string | null, method?: str
   return method === "CARD" ? "Card Terminal (General)" : "Direct Bank Transfer";
 }
 
+function detectCardType(notes?: string | null, ref?: string | null, method?: string): string | null {
+  if (method !== "CARD") return null;
+  const hay = `${notes || ""} ${ref || ""}`.toLowerCase();
+  if (hay.includes("visa")) return "Visa";
+  if (hay.includes("mastercard") || hay.includes("master card") || hay.includes("master")) return "Mastercard";
+  if (hay.includes("amex") || hay.includes("american express")) return "Amex";
+  if (hay.includes("debit")) return "Debit Card";
+  if (hay.includes("credit card") || hay.includes("credit")) return "Credit Card";
+  if (hay.includes("lankaqr") || hay.includes("qr")) return "LankaQR / Card";
+  return "Standard POS Card";
+}
+
+function extractPosCostFromNotes(notes?: string | null): number {
+  if (!notes) return 0;
+  const match = notes.match(/Cost:\s*LKR\s*([0-9]+(?:\.[0-9]+)?)/i);
+  if (!match) return 0;
+  const val = Number(match[1]);
+  return Number.isFinite(val) && val > 0 ? val : 0;
+}
+
 export async function getSalesScreenData(
   auth: ScreenAuthContext,
   opts: { branch?: string; range?: string; startDate?: string; endDate?: string; department?: string } = {},
@@ -173,8 +193,8 @@ export async function getSalesScreenData(
           amount: true,
           notes: true,
           paymentDate: true,
-          customer: { select: { name: true, phone: true } },
-          shop: { select: { name: true } },
+          customer: { select: { name: true, phone: true, email: true, address: true } },
+          shop: { select: { name: true, address: true, phone: true } },
         },
       }),
       prisma.repairPartsUsed.findMany({
@@ -184,8 +204,10 @@ export async function getSalesScreenData(
         },
         select: {
           quantityUsed: true,
+          unitPrice: true,
           totalPrice: true,
-          part: { select: { partName: true, category: true } },
+          addedAt: true,
+          part: { select: { partName: true, category: true, unitCost: true } },
         },
       }),
       prisma.user.findMany({
@@ -223,6 +245,31 @@ export async function getSalesScreenData(
     const pendingPaymentsList = payments.filter((p) => p.status === "PENDING");
 
     const completedRevenue = completedPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const repairRevenue = completedPayments
+      .filter((p) => Boolean(p.repairId))
+      .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const counterRevenue = completedPayments
+      .filter((p) => !p.repairId)
+      .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+
+    const repairCost =
+      deptKey === "Sales"
+        ? 0
+        : repairPartsUsed.reduce(
+            (sum, u) => sum + Number(u.quantityUsed || 0) * Number(u.part?.unitCost ?? u.unitPrice ?? 0),
+            0,
+          );
+    const counterCost =
+      deptKey === "Repair"
+        ? 0
+        : completedPayments
+            .filter((p) => !p.repairId)
+            .reduce((sum, p) => sum + extractPosCostFromNotes(p.notes), 0);
+    const totalCost = Number((repairCost + counterCost).toFixed(2));
+    const netProfit = Number((completedRevenue - totalCost).toFixed(2));
+    const repairProfit = Number((repairRevenue - repairCost).toFixed(2));
+    const counterProfit = Number((counterRevenue - counterCost).toFixed(2));
+
     const salesToday = completedPayments
       .filter((p) => p.paymentDate >= startOfToday)
       .reduce((sum, p) => sum + Number(p.amount || 0), 0);
@@ -232,15 +279,21 @@ export async function getSalesScreenData(
       (p) => Date.now() - p.paymentDate.getTime() > 24 * 60 * 60 * 1000,
     ).length;
 
-    // Sales & collections time-series
+    // Sales & collections time-series with Revenue, Cost & Net Profit split by Repair vs Counter
     const trend: Array<{
       day: string;
       invoices: number;
       sales: number;
+      cost: number;
+      netProfit: number;
       repairInvoices: number;
       repairSales: number;
+      repairCost: number;
+      repairProfit: number;
       counterInvoices: number;
       counterSales: number;
+      counterCost: number;
+      counterProfit: number;
     }> = [];
 
     const buildBucket = (label: string, bStart: Date, bEnd: Date) => {
@@ -249,14 +302,37 @@ export async function getSalesScreenData(
       );
       const repairOnly = inBucket.filter((p) => Boolean(p.repairId));
       const counterOnly = inBucket.filter((p) => !p.repairId);
+      const bSales = inBucket.reduce((s, p) => s + Number(p.amount || 0), 0);
+      const bRepairSales = repairOnly.reduce((s, p) => s + Number(p.amount || 0), 0);
+      const bCounterSales = counterOnly.reduce((s, p) => s + Number(p.amount || 0), 0);
+      const bRepairCost =
+        deptKey === "Sales"
+          ? 0
+          : repairPartsUsed
+              .filter((u) => u.addedAt >= bStart && u.addedAt <= bEnd)
+              .reduce(
+                (s, u) => s + Number(u.quantityUsed || 0) * Number(u.part?.unitCost ?? u.unitPrice ?? 0),
+                0,
+              );
+      const bCounterCost =
+        deptKey === "Repair"
+          ? 0
+          : counterOnly.reduce((s, p) => s + extractPosCostFromNotes(p.notes), 0);
+      const bCost = Number((bRepairCost + bCounterCost).toFixed(2));
       return {
         day: label,
         invoices: inBucket.length,
-        sales: inBucket.reduce((s, p) => s + Number(p.amount || 0), 0),
+        sales: bSales,
+        cost: bCost,
+        netProfit: Number((bSales - bCost).toFixed(2)),
         repairInvoices: repairOnly.length,
-        repairSales: repairOnly.reduce((s, p) => s + Number(p.amount || 0), 0),
+        repairSales: bRepairSales,
+        repairCost: Number(bRepairCost.toFixed(2)),
+        repairProfit: Number((bRepairSales - bRepairCost).toFixed(2)),
         counterInvoices: counterOnly.length,
-        counterSales: counterOnly.reduce((s, p) => s + Number(p.amount || 0), 0),
+        counterSales: bCounterSales,
+        counterCost: Number(bCounterCost.toFixed(2)),
+        counterProfit: Number((bCounterSales - bCounterCost).toFixed(2)),
       };
     };
 
@@ -418,6 +494,14 @@ export async function getSalesScreenData(
       products,
       summary: {
         totalRevenue: completedRevenue,
+        totalCost,
+        netProfit,
+        repairRevenue,
+        repairCost: Number(repairCost.toFixed(2)),
+        repairProfit,
+        counterRevenue,
+        counterCost: Number(counterCost.toFixed(2)),
+        counterProfit,
         salesToday,
         totalInvoices: payments.length,
         pendingPayments: pendingCount,
@@ -434,12 +518,20 @@ export async function getSalesScreenData(
         id: p.id,
         reference: p.transactionReference || p.id.slice(-8).toUpperCase(),
         customerName: p.customer?.name ?? "Walk-in Customer",
+        customerPhone: p.customer?.phone ?? undefined,
+        customerEmail: p.customer?.email ?? undefined,
+        customerAddress: p.customer?.address ?? undefined,
         phoneSuffix: p.customer?.phone ? p.customer.phone.slice(-4) : undefined,
         branch: p.shop?.name ?? "Colombo",
+        branchAddress: p.shop?.address ?? undefined,
+        branchPhone: p.shop?.phone ?? undefined,
         cashier: (p.userId && userMap.get(p.userId)) || p.shop?.name || "Front desk",
         method: p.paymentMethod,
         bankName: detectBankName(p.notes, p.transactionReference, p.paymentMethod),
+        cardType: detectCardType(p.notes, p.transactionReference, p.paymentMethod),
         isRepair: Boolean(p.repairId),
+        repairId: p.repairId ?? undefined,
+        notes: p.notes ?? undefined,
         status: p.status,
         amount: Number(p.amount || 0),
         date: p.paymentDate.toISOString(),
@@ -536,9 +628,6 @@ export async function createPosCheckoutSale(
   if (!payload.items || payload.items.length === 0) {
     throw new Error("Cart is empty");
   }
-  if (!payload.payments || payload.payments.length === 0) {
-    throw new Error("At least one payment method is required");
-  }
 
   return runAsSystem(async () => {
     const { shops } = await resolveShopFilter(auth.tenant_id, payload.branch);
@@ -594,15 +683,18 @@ export async function createPosCheckoutSale(
         }
       }
 
-      // Decrement inventory stock for each real part
+      // Decrement inventory stock for each real part & accumulate bought cost (unitCost)
+      let totalItemsCost = 0;
       for (const item of payload.items) {
         if (!item.partId.startsWith("resumed-")) {
           const part = await tx.partsInventory.findUnique({
             where: { id: item.partId },
-            select: { id: true, quantityInStock: true, partName: true },
+            select: { id: true, quantityInStock: true, partName: true, unitCost: true },
           });
           if (part) {
-            const nextQty = Math.max(0, part.quantityInStock - Math.max(1, item.qty));
+            const qtyUsed = Math.max(1, item.qty);
+            totalItemsCost += Number(part.unitCost || 0) * qtyUsed;
+            const nextQty = Math.max(0, part.quantityInStock - qtyUsed);
             await tx.partsInventory.update({
               where: { id: part.id },
               data: { quantityInStock: nextQty },
@@ -611,8 +703,9 @@ export async function createPosCheckoutSale(
         }
       }
 
+      const paidLegs = (payload.payments ?? []).filter((p) => Number(p.amount || 0) > 0);
       const totalPaid = Number(
-        payload.payments.reduce((s, p) => s + Number(p.amount || 0), 0).toFixed(2),
+        paidLegs.reduce((s, p) => s + Number(p.amount || 0), 0).toFixed(2),
       );
       const changeGiven = Number(Math.max(0, totalPaid - payload.total).toFixed(2));
       const creditBalance = Number(Math.max(0, payload.total - totalPaid).toFixed(2));
@@ -621,24 +714,27 @@ export async function createPosCheckoutSale(
         throw new Error("Customer name/account is required when leaving a credit balance");
       }
 
-      // Create COMPLETED payment record(s) for the actual paid amount(s)
+      // Create COMPLETED payment record(s) only for non-zero paid amounts
       const createdPayments = [];
-      for (let idx = 0; idx < payload.payments.length; idx++) {
-        const leg = payload.payments[idx];
+      for (let idx = 0; idx < paidLegs.length; idx++) {
+        const leg = paidLegs[idx];
         const appliedAmount =
           leg.method === "CASH" && changeGiven > 0
             ? Math.max(0, Number(leg.amount) - changeGiven)
             : Number(leg.amount);
         const legRef =
-          payload.payments.length === 1 && creditBalance <= 0.01
+          paidLegs.length === 1 && creditBalance <= 0.01
             ? baseRef
             : `${baseRef}-${idx + 1}`;
         const bankTag =
           leg.method !== "CASH" && leg.bankName
             ? `Bank: ${leg.bankName}${leg.referenceLast4 ? ` (${leg.referenceLast4})` : ""}`
             : "";
+        const legShare = payload.total > 0 ? appliedAmount / payload.total : 0;
+        const legCost = Number((totalItemsCost * legShare).toFixed(2));
         const combinedNotes = [
           bankTag,
+          legCost > 0 ? `Cost: LKR ${legCost.toFixed(2)}` : "",
           creditBalance > 0.01 ? `Partial payment (Credit LKR ${creditBalance.toFixed(2)})` : "",
           payload.notes?.trim() || "",
           `POS ${payload.items.length} item(s)`,
@@ -729,6 +825,335 @@ export async function createPosCheckoutSale(
     salesCache.clear();
     screenCache.clear();
     return result;
+  });
+}
+
+// ───────────────────────── PAYMENT METHODS DETAIL ─────────────────────────
+
+export async function getPaymentMethodsDetailData(
+  auth: ScreenAuthContext,
+  opts: {
+    branch?: string;
+    range?: string;
+    startDate?: string;
+    endDate?: string;
+    department?: string;
+  } = {},
+) {
+  const branchKey = opts.branch || "All branches";
+  const deptKey = opts.department || "All departments";
+  const rangeKey =
+    opts.range === "custom" && opts.startDate && opts.endDate
+      ? "custom"
+      : opts.range === "30d"
+        ? "30d"
+        : opts.range === "90d"
+          ? "90d"
+          : "7d";
+
+  const now = new Date();
+  const startOfToday = new Date(now);
+  startOfToday.setHours(0, 0, 0, 0);
+
+  let rangeStart = new Date(startOfToday);
+  let rangeEnd = new Date(startOfToday);
+  rangeEnd.setDate(rangeEnd.getDate() + 1);
+
+  if (rangeKey === "custom" && opts.startDate && opts.endDate) {
+    const parsedStart = new Date(`${opts.startDate}T00:00:00`);
+    const parsedEnd = new Date(`${opts.endDate}T23:59:59.999`);
+    if (!Number.isNaN(parsedStart.getTime()) && !Number.isNaN(parsedEnd.getTime())) {
+      rangeStart = parsedStart;
+      rangeEnd = parsedEnd;
+    }
+  } else {
+    const days = rangeKey === "90d" ? 90 : rangeKey === "30d" ? 30 : 7;
+    rangeStart.setDate(rangeStart.getDate() - (days - 1));
+  }
+
+  return runAsSystem(async () => {
+    const { shops } = await resolveShopFilter(auth.tenant_id, branchKey);
+    const activeShopId =
+      branchKey && branchKey !== "All branches"
+        ? shops.find((s) => s.name.toLowerCase() === branchKey.toLowerCase())?.id ?? null
+        : null;
+
+    const [rawPayments, users] = await Promise.all([
+      prisma.payment.findMany({
+        where: {
+          tenantId: auth.tenant_id,
+          status: "COMPLETED",
+          paymentDate: { gte: rangeStart, lte: rangeEnd },
+          ...(activeShopId ? { shopId: activeShopId } : {}),
+        },
+        orderBy: { paymentDate: "desc" },
+        take: 500,
+        select: {
+          id: true,
+          shopId: true,
+          repairId: true,
+          userId: true,
+          customerId: true,
+          transactionReference: true,
+          paymentMethod: true,
+          amount: true,
+          notes: true,
+          paymentDate: true,
+          customer: { select: { id: true, name: true, phone: true } },
+          shop: { select: { name: true } },
+          repair: { select: { reference: true } },
+        },
+      }),
+      prisma.user.findMany({
+        where: { tenantId: auth.tenant_id },
+        select: { id: true, fullName: true, name: true },
+      }),
+    ]);
+
+    const userMap = new Map(users.map((u) => [u.id, u.fullName || u.name || "Staff"]));
+
+    const payments = rawPayments.filter((p) => {
+      if (deptKey === "Repair" && !p.repairId) return false;
+      if (deptKey === "Sales" && p.repairId) return false;
+      return true;
+    });
+
+    let cashAmount = 0;
+    let cashCount = 0;
+    let cardAmount = 0;
+    let cardCount = 0;
+    let transferAmount = 0;
+    let transferCount = 0;
+    let repairCollected = 0;
+    let counterCollected = 0;
+
+    const bankMap = new Map<
+      string,
+      {
+        bank: string;
+        cardAmount: number;
+        cardCount: number;
+        transferAmount: number;
+        transferCount: number;
+        total: number;
+        count: number;
+      }
+    >();
+
+    const cardTypeMap = new Map<
+      string,
+      { cardType: string; amount: number; count: number }
+    >();
+
+    const transactions = payments.map((p) => {
+      const amt = Number(p.amount || 0);
+      const isCard = p.paymentMethod === "CARD";
+      const isCash = p.paymentMethod === "CASH";
+      const methodKey: "CASH" | "CARD" | "BANK_TRANSFER" = isCash
+        ? "CASH"
+        : isCard
+          ? "CARD"
+          : "BANK_TRANSFER";
+
+      if (isCash) {
+        cashAmount += amt;
+        cashCount += 1;
+      } else if (isCard) {
+        cardAmount += amt;
+        cardCount += 1;
+      } else {
+        transferAmount += amt;
+        transferCount += 1;
+      }
+
+      if (p.repairId) repairCollected += amt;
+      else counterCollected += amt;
+
+      const bankName = detectBankName(p.notes, p.transactionReference, p.paymentMethod);
+      const cardType = detectCardType(p.notes, p.transactionReference, p.paymentMethod);
+      if (cardType) {
+        const curCard = cardTypeMap.get(cardType) ?? { cardType, amount: 0, count: 0 };
+        curCard.amount += amt;
+        curCard.count += 1;
+        cardTypeMap.set(cardType, curCard);
+      }
+      if (bankName) {
+        const cur = bankMap.get(bankName) ?? {
+          bank: bankName,
+          cardAmount: 0,
+          cardCount: 0,
+          transferAmount: 0,
+          transferCount: 0,
+          total: 0,
+          count: 0,
+        };
+        if (isCard) {
+          cur.cardAmount += amt;
+          cur.cardCount += 1;
+        } else {
+          cur.transferAmount += amt;
+          cur.transferCount += 1;
+        }
+        cur.total += amt;
+        cur.count += 1;
+        bankMap.set(bankName, cur);
+      }
+
+      const rawPhone = p.customer?.phone || "";
+      const digits = rawPhone.replace(/\D/g, "");
+      const phoneSuffix = digits.length >= 4 ? digits.slice(-4) : "";
+
+      return {
+        id: p.id,
+        reference: p.transactionReference || p.id.slice(-8).toUpperCase(),
+        customerId: p.customer?.id ?? null,
+        customerName: p.customer?.name || "Walk-in customer",
+        phoneSuffix,
+        branch: p.shop?.name ?? "Main",
+        cashier: (p.userId && userMap.get(p.userId)) || "Staff",
+        method: methodKey,
+        bankName,
+        cardType,
+        isRepair: Boolean(p.repairId),
+        repairRef: p.repair?.reference ?? null,
+        amount: amt,
+        date: p.paymentDate.toISOString(),
+        notes: p.notes || "",
+      };
+    });
+
+    const totalCollected = cashAmount + cardAmount + transferAmount;
+    const digitalTotal = cardAmount + transferAmount;
+    const safeTotal = Math.max(1, totalCollected);
+    const safeDigital = Math.max(1, digitalTotal);
+
+    const methods = [
+      {
+        key: "CASH" as const,
+        label: "Cash",
+        amount: cashAmount,
+        count: cashCount,
+        pct: totalCollected > 0 ? Math.round((cashAmount / safeTotal) * 100) : 0,
+        avgAmount: cashCount > 0 ? Number((cashAmount / cashCount).toFixed(2)) : 0,
+        color: "#02A9B7",
+      },
+      {
+        key: "CARD" as const,
+        label: "Card",
+        amount: cardAmount,
+        count: cardCount,
+        pct: totalCollected > 0 ? Math.round((cardAmount / safeTotal) * 100) : 0,
+        avgAmount: cardCount > 0 ? Number((cardAmount / cardCount).toFixed(2)) : 0,
+        color: "#EA9127",
+      },
+      {
+        key: "BANK_TRANSFER" as const,
+        label: "Transfer",
+        amount: transferAmount,
+        count: transferCount,
+        pct: totalCollected > 0 ? Math.round((transferAmount / safeTotal) * 100) : 0,
+        avgAmount: transferCount > 0 ? Number((transferAmount / transferCount).toFixed(2)) : 0,
+        color: "#038593",
+      },
+    ];
+
+    const banks = Array.from(bankMap.values())
+      .map((b) => ({
+        ...b,
+        pctOfDigital: digitalTotal > 0 ? Math.round((b.total / safeDigital) * 100) : 0,
+        pctOfTotal: totalCollected > 0 ? Math.round((b.total / safeTotal) * 100) : 0,
+      }))
+      .sort((a, b) => b.total - a.total);
+
+    const safeCardTotal = Math.max(1, cardAmount);
+    const cardTypes = Array.from(cardTypeMap.values())
+      .map((c) => ({
+        ...c,
+        pctOfCard: cardAmount > 0 ? Math.round((c.amount / safeCardTotal) * 100) : 0,
+        pctOfTotal: totalCollected > 0 ? Math.round((c.amount / safeTotal) * 100) : 0,
+      }))
+      .sort((a, b) => b.amount - a.amount);
+
+    // Time-series trend by payment method
+    const trend: Array<{
+      label: string;
+      cash: number;
+      card: number;
+      transfer: number;
+      total: number;
+    }> = [];
+
+    const pushBucket = (label: string, bStart: Date, bEnd: Date) => {
+      let cash = 0;
+      let card = 0;
+      let transfer = 0;
+      for (const p of payments) {
+        if (p.paymentDate >= bStart && p.paymentDate <= bEnd) {
+          const amt = Number(p.amount || 0);
+          if (p.paymentMethod === "CASH") cash += amt;
+          else if (p.paymentMethod === "CARD") card += amt;
+          else transfer += amt;
+        }
+      }
+      trend.push({ label, cash, card, transfer, total: cash + card + transfer });
+    };
+
+    if (rangeKey === "custom" && opts.startDate && opts.endDate) {
+      const startMs = rangeStart.getTime();
+      const endMs = rangeEnd.getTime();
+      const totalDays = Math.max(1, Math.ceil((endMs - startMs) / (1000 * 60 * 60 * 24)));
+      const buckets = Math.min(7, totalDays);
+      const bucketMs = (endMs - startMs) / buckets;
+      for (let i = 0; i < buckets; i++) {
+        const bStart = new Date(startMs + i * bucketMs);
+        const bEnd = new Date(startMs + (i + 1) * bucketMs);
+        const label = bStart.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+        pushBucket(label, bStart, bEnd);
+      }
+    } else {
+      const seriesBuckets = rangeKey === "7d" ? 7 : 6;
+      const bucketDays = rangeKey === "7d" ? 1 : rangeKey === "30d" ? 5 : 15;
+      for (let i = seriesBuckets - 1; i >= 0; i--) {
+        const end = new Date(startOfToday);
+        end.setDate(end.getDate() - i * bucketDays + 1);
+        const start = new Date(end);
+        start.setDate(start.getDate() - bucketDays);
+        const bEnd = new Date(end.getTime() - 1);
+        const label =
+          rangeKey === "7d"
+            ? start.toLocaleDateString("en-US", { weekday: "short" })
+            : start.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+        pushBucket(label, start, bEnd);
+      }
+    }
+
+    return {
+      branches: ["All branches", ...shops.map((s) => s.name)],
+      summary: {
+        totalCollected,
+        totalCount: payments.length,
+        avgTransaction:
+          payments.length > 0 ? Number((totalCollected / payments.length).toFixed(2)) : 0,
+        cashAmount,
+        cashCount,
+        cashPct: methods[0].pct,
+        cardAmount,
+        cardCount,
+        cardPct: methods[1].pct,
+        transferAmount,
+        transferCount,
+        transferPct: methods[2].pct,
+        digitalTotal,
+        bankCount: banks.length,
+        repairCollected,
+        counterCollected,
+      },
+      methods,
+      banks,
+      cardTypes,
+      trend,
+      transactions,
+    };
   });
 }
 
@@ -1836,43 +2261,63 @@ export async function getReportsScreenData(
   auth: ScreenAuthContext,
   opts: { branch?: string; range?: string; startDate?: string; endDate?: string; department?: string } = {},
 ) {
-  return runAsSystem(async () => {
-    const { shops, shopWhere } = await resolveShopFilter(auth.tenant_id, opts.branch);
-    const deptKey = opts.department || "All departments";
-    const isCustom = opts.range === "custom" && opts.startDate && opts.endDate;
-    const days = opts.range === "30d" ? 30 : opts.range === "90d" ? 90 : 7;
-    const now = new Date();
-    const startOfToday = new Date(now);
-    startOfToday.setHours(0, 0, 0, 0);
-    let rangeStart = new Date(startOfToday);
-    let rangeEnd = new Date(startOfToday);
-    rangeEnd.setDate(rangeEnd.getDate() + 1);
-    if (isCustom) {
-      const ps = new Date(`${opts.startDate}T00:00:00`);
-      const pe = new Date(`${opts.endDate}T23:59:59.999`);
-      if (!Number.isNaN(ps.getTime()) && !Number.isNaN(pe.getTime())) {
-        rangeStart = ps;
-        rangeEnd = pe;
-      } else {
-        rangeStart.setDate(rangeStart.getDate() - 6);
-      }
-    } else {
-      rangeStart.setDate(rangeStart.getDate() - (days - 1));
-    }
+  const branchKey = opts.branch || "All branches";
+  const deptKey = opts.department || "All departments";
+  const isCustom = opts.range === "custom" && opts.startDate && opts.endDate;
+  const rangeKey = isCustom ? `custom:${opts.startDate}:${opts.endDate}` : opts.range || "7d";
+  const cacheKey = `reports:${auth.tenant_id}:${branchKey}:${deptKey}:${rangeKey}`;
 
-    const [rawPayments, repairs, parts, technicians] = await Promise.all([
-      prisma.payment.findMany({
-        where: {
-          tenantId: auth.tenant_id,
-          status: "COMPLETED",
-          paymentDate: { gte: rangeStart, lte: rangeEnd },
-          ...shopWhere,
-        },
-        select: { shopId: true, repairId: true, amount: true, paymentDate: true },
-      }),
+  return withScreenCache(cacheKey, () =>
+    runAsSystem(async () => {
+      const { shops, shopWhere } = await resolveShopFilter(auth.tenant_id, branchKey);
+      const activeShopId =
+        branchKey && branchKey !== "All branches"
+          ? shops.find((s) => s.name.toLowerCase() === branchKey.toLowerCase())?.id ?? null
+          : null;
+      const days = opts.range === "30d" ? 30 : opts.range === "90d" ? 90 : 7;
+      const now = new Date();
+      const startOfToday = new Date(now);
+      startOfToday.setHours(0, 0, 0, 0);
+      let rangeStart = new Date(startOfToday);
+      let rangeEnd = new Date(startOfToday);
+      rangeEnd.setDate(rangeEnd.getDate() + 1);
+      if (isCustom) {
+        const ps = new Date(`${opts.startDate}T00:00:00`);
+        const pe = new Date(`${opts.endDate}T23:59:59.999`);
+        if (!Number.isNaN(ps.getTime()) && !Number.isNaN(pe.getTime())) {
+          rangeStart = ps;
+          rangeEnd = pe;
+        } else {
+          rangeStart.setDate(rangeStart.getDate() - 6);
+        }
+      } else {
+        rangeStart.setDate(rangeStart.getDate() - (days - 1));
+      }
+
+      const [rawAllTenantPayments, repairs, repairPartsUsed, parts, technicians] = await Promise.all([
+        prisma.payment.findMany({
+          where: {
+            tenantId: auth.tenant_id,
+            status: "COMPLETED",
+            paymentDate: { gte: rangeStart, lte: rangeEnd },
+          },
+          select: { shopId: true, repairId: true, amount: true, notes: true, paymentDate: true },
+        }),
       prisma.repair.findMany({
         where: { tenantId: auth.tenant_id, ...shopWhere },
         select: { id: true, shopId: true, status: true, technicianId: true, createdAt: true, updatedAt: true },
+      }),
+      prisma.repairPartsUsed.findMany({
+        where: {
+          addedAt: { gte: rangeStart, lte: rangeEnd },
+          repair: { tenantId: auth.tenant_id, ...shopWhere },
+        },
+        select: {
+          quantityUsed: true,
+          unitPrice: true,
+          addedAt: true,
+          part: { select: { unitCost: true } },
+        },
       }),
       prisma.partsInventory.findMany({
         where: { tenantId: auth.tenant_id, isActive: true, ...shopWhere },
@@ -1884,14 +2329,38 @@ export async function getReportsScreenData(
       }),
     ]);
 
-    const payments = rawPayments.filter((p) => {
+    const allPayments = rawAllTenantPayments.filter((p) => {
       if (deptKey === "Sales") return !p.repairId;
       if (deptKey === "Repair") return Boolean(p.repairId);
       return true;
     });
+    const payments = activeShopId
+      ? allPayments.filter((p) => p.shopId === activeShopId)
+      : allPayments;
 
     const doneStatuses = new Set(["DELIVERED", "PAID"]);
     const totalRevenue = payments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const repairRevenue = payments
+      .filter((p) => Boolean(p.repairId))
+      .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const counterRevenue = payments
+      .filter((p) => !p.repairId)
+      .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const repairCost =
+      deptKey === "Sales"
+        ? 0
+        : repairPartsUsed.reduce(
+            (sum, u) => sum + Number(u.quantityUsed || 0) * Number(u.part?.unitCost ?? u.unitPrice ?? 0),
+            0,
+          );
+    const counterCost =
+      deptKey === "Repair"
+        ? 0
+        : payments
+            .filter((p) => !p.repairId)
+            .reduce((sum, p) => sum + extractPosCostFromNotes(p.notes), 0);
+    const totalCost = Number((repairCost + counterCost).toFixed(2));
+    const netProfit = Number((totalRevenue - totalCost).toFixed(2));
     const completedJobs = repairs.filter((r) => doneStatuses.has(r.status)).length;
     const stockValuation = parts.reduce(
       (sum, p) => sum + Number(p.unitCost || 0) * Math.max(0, p.quantityInStock),
@@ -1914,8 +2383,47 @@ export async function getReportsScreenData(
     const avgTurnaroundDays =
       samples > 0 ? Number((totalMs / samples / (1000 * 60 * 60 * 24)).toFixed(1)) : 2.1;
 
-    // Trend buckets
-    const trend: Array<{ label: string; jobs: number; revenue: number }> = [];
+    // Trend buckets with Revenue, Cost & Net Profit
+    const trend: Array<{
+      label: string;
+      jobs: number;
+      revenue: number;
+      cost: number;
+      netProfit: number;
+    }> = [];
+    const buildReportBucket = (label: string, bStart: Date, bEnd: Date, inclusiveEnd: boolean) => {
+      const inPay = payments.filter((p) =>
+        inclusiveEnd
+          ? p.paymentDate >= bStart && p.paymentDate <= bEnd
+          : p.paymentDate >= bStart && p.paymentDate < bEnd,
+      );
+      const revenue = inPay.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+      const bRepairCost =
+        deptKey === "Sales"
+          ? 0
+          : repairPartsUsed
+              .filter((u) =>
+                inclusiveEnd
+                  ? u.addedAt >= bStart && u.addedAt <= bEnd
+                  : u.addedAt >= bStart && u.addedAt < bEnd,
+              )
+              .reduce(
+                (sum, u) => sum + Number(u.quantityUsed || 0) * Number(u.part?.unitCost ?? u.unitPrice ?? 0),
+                0,
+              );
+      const bCounterCost =
+        deptKey === "Repair"
+          ? 0
+          : inPay
+              .filter((p) => !p.repairId)
+              .reduce((sum, p) => sum + extractPosCostFromNotes(p.notes), 0);
+      const cost = Number((bRepairCost + bCounterCost).toFixed(2));
+      const jobs = repairs.filter((r) =>
+        inclusiveEnd ? r.createdAt >= bStart && r.createdAt <= bEnd : r.createdAt >= bStart && r.createdAt < bEnd,
+      ).length;
+      return { label, jobs, revenue, cost, netProfit: Number((revenue - cost).toFixed(2)) };
+    };
+
     if (isCustom) {
       const startMs = rangeStart.getTime();
       const endMs = rangeEnd.getTime();
@@ -1926,11 +2434,7 @@ export async function getReportsScreenData(
         const bStart = new Date(startMs + i * bucketMs);
         const bEnd = new Date(startMs + (i + 1) * bucketMs);
         const label = bStart.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-        const revenue = payments
-          .filter((p) => p.paymentDate >= bStart && p.paymentDate <= bEnd)
-          .reduce((sum, p) => sum + Number(p.amount || 0), 0);
-        const jobs = repairs.filter((r) => r.createdAt >= bStart && r.createdAt <= bEnd).length;
-        trend.push({ label, jobs, revenue });
+        trend.push(buildReportBucket(label, bStart, bEnd, true));
       }
     } else {
       const buckets = days === 7 ? 7 : 6;
@@ -1944,28 +2448,11 @@ export async function getReportsScreenData(
           days === 7
             ? start.toLocaleDateString("en-US", { weekday: "short" })
             : start.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-        const revenue = payments
-          .filter((p) => p.paymentDate >= start && p.paymentDate < end)
-          .reduce((sum, p) => sum + Number(p.amount || 0), 0);
-        const jobs = repairs.filter((r) => r.createdAt >= start && r.createdAt < end).length;
-        trend.push({ label, jobs, revenue });
+        trend.push(buildReportBucket(label, start, end, false));
       }
     }
 
-    // Branch top 3
-    const rawAllPayments = await prisma.payment.findMany({
-      where: {
-        tenantId: auth.tenant_id,
-        status: "COMPLETED",
-        paymentDate: { gte: rangeStart, lte: rangeEnd },
-      },
-      select: { shopId: true, repairId: true, amount: true },
-    });
-    const allPayments = rawAllPayments.filter((p) => {
-      if (deptKey === "Sales") return !p.repairId;
-      if (deptKey === "Repair") return Boolean(p.repairId);
-      return true;
-    });
+    // Branch top 3 (recomputed in memory from the single payments fetch)
     const branchTop3 = shops
       .map((s) => ({
         name: s.name,
@@ -1980,6 +2467,12 @@ export async function getReportsScreenData(
       branches: ["All branches", ...shops.map((s) => s.name)],
       kpis: {
         revenue: totalRevenue,
+        totalCost,
+        netProfit,
+        repairRevenue,
+        repairCost: Number(repairCost.toFixed(2)),
+        counterRevenue,
+        counterCost: Number(counterCost.toFixed(2)),
         jobsCompleted: completedJobs,
         totalJobs: repairs.length,
         technicianCount: technicians.length,
@@ -1995,7 +2488,651 @@ export async function getReportsScreenData(
       trend,
       branchTop3,
     };
-  });
+  }));
+}
+
+// ───────────────────────── 7b. REPORT DETAIL (ALL 8 SLUGS) ─────────────────────────
+
+export async function getReportDetailData(
+  auth: ScreenAuthContext,
+  slug: string,
+  opts: {
+    branch?: string;
+    range?: string;
+    startDate?: string;
+    endDate?: string;
+    department?: string;
+    techId?: string;
+  } = {},
+) {
+  const branchKey = opts.branch || "All branches";
+  const deptKey = opts.department || "All departments";
+  const techFilter = opts.techId || "";
+  const isCustom = opts.range === "custom" && opts.startDate && opts.endDate;
+  const rangeKey = isCustom ? `custom:${opts.startDate}:${opts.endDate}` : opts.range || "30d";
+  const cacheKey = `report-detail:${auth.tenant_id}:${slug}:${branchKey}:${deptKey}:${rangeKey}:${techFilter}`;
+
+  return withScreenCache(cacheKey, () =>
+    runAsSystem(async () => {
+      const { shops, shopWhere } = await resolveShopFilter(auth.tenant_id, branchKey);
+      const activeShopId =
+        branchKey && branchKey !== "All branches"
+          ? shops.find((s) => s.name.toLowerCase() === branchKey.toLowerCase())?.id ?? null
+          : null;
+      const days = opts.range === "90d" ? 90 : opts.range === "7d" ? 7 : 30;
+      const now = new Date();
+      const startOfToday = new Date(now);
+      startOfToday.setHours(0, 0, 0, 0);
+      let rangeStart = new Date(startOfToday);
+      let rangeEnd = new Date(startOfToday);
+      rangeEnd.setDate(rangeEnd.getDate() + 1);
+      if (isCustom) {
+        const ps = new Date(`${opts.startDate}T00:00:00`);
+        const pe = new Date(`${opts.endDate}T23:59:59.999`);
+        if (!Number.isNaN(ps.getTime()) && !Number.isNaN(pe.getTime())) {
+          rangeStart = ps;
+          rangeEnd = pe;
+        } else {
+          rangeStart.setDate(rangeStart.getDate() - 29);
+        }
+      } else {
+        rangeStart.setDate(rangeStart.getDate() - (days - 1));
+      }
+
+      const fmtLkr = (n: number) =>
+        `LKR ${Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      const fmtDate = (d: Date) =>
+        d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+      const doneStatuses = new Set(["DELIVERED", "PAID"]);
+
+      const [payments, repairs, partsUsed, parts, technicians] = await Promise.all([
+        prisma.payment.findMany({
+          where: {
+            tenantId: auth.tenant_id,
+            paymentDate: { gte: rangeStart, lte: rangeEnd },
+          },
+          orderBy: { paymentDate: "desc" },
+          include: {
+            customer: { select: { name: true, phone: true } },
+            shop: { select: { name: true } },
+            repair: { select: { reference: true } },
+          },
+        }),
+        prisma.repair.findMany({
+          where: { tenantId: auth.tenant_id, ...shopWhere },
+          orderBy: { createdAt: "desc" },
+          include: {
+            shop: { select: { name: true } },
+            customer: { select: { name: true, phone: true } },
+            device: { select: { brand: true, model: true } },
+            technician: { select: { id: true, fullName: true } },
+            repairPartsUsed: {
+              select: {
+                quantityUsed: true,
+                unitPrice: true,
+                part: { select: { unitCost: true } },
+              },
+            },
+          },
+        }),
+        prisma.repairPartsUsed.findMany({
+          where: {
+            addedAt: { gte: rangeStart, lte: rangeEnd },
+            repair: { tenantId: auth.tenant_id, ...shopWhere },
+          },
+          orderBy: { addedAt: "desc" },
+          include: {
+            part: { select: { partName: true, partNumber: true, category: true, unitCost: true } },
+            repair: { select: { reference: true, shop: { select: { name: true } } } },
+          },
+        }),
+        prisma.partsInventory.findMany({
+          where: { tenantId: auth.tenant_id, isActive: true, ...shopWhere },
+          orderBy: { partName: "asc" },
+          include: { shop: { select: { name: true } } },
+        }),
+        prisma.user.findMany({
+          where: { tenantId: auth.tenant_id, role: "TECHNICIAN", isActive: true },
+          orderBy: { fullName: "asc" },
+          select: { id: true, fullName: true, shopId: true },
+        }),
+      ]);
+
+      const scopedPayments = payments.filter((p) => {
+        if (activeShopId && p.shopId !== activeShopId) return false;
+        if (deptKey === "Sales" && p.repairId) return false;
+        if (deptKey === "Repair" && !p.repairId) return false;
+        return true;
+      });
+      const completedPayments = scopedPayments.filter((p) => p.status === "COMPLETED");
+      const pendingPayments = scopedPayments.filter((p) => p.status === "PENDING");
+
+      const baseBranches = ["All branches", ...shops.map((s) => s.name)];
+      const techList = technicians.map((t) => ({ id: t.id, name: t.fullName }));
+
+      // 1. Branch comparison (ALL branches side by side)
+      if (slug === "branch-comparison") {
+        const allRepairs =
+          activeShopId
+            ? await prisma.repair.findMany({
+                where: { tenantId: auth.tenant_id },
+                select: { shopId: true, status: true },
+              })
+            : repairs;
+        const allParts =
+          activeShopId
+            ? await prisma.partsInventory.findMany({
+                where: { tenantId: auth.tenant_id, isActive: true },
+                select: { shopId: true, quantityInStock: true, minimumStockLevel: true, unitCost: true },
+              })
+            : parts;
+
+        const branchRows = shops
+          .map((s) => {
+            const bPay = payments.filter((p) => p.shopId === s.id && p.status === "COMPLETED");
+            const bRev = bPay.reduce((acc, p) => acc + Number(p.amount || 0), 0);
+            const bUnpaid = payments
+              .filter((p) => p.shopId === s.id && p.status === "PENDING")
+              .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+            const bCounterCost = bPay
+              .filter((p) => !p.repairId)
+              .reduce((acc, p) => acc + extractPosCostFromNotes(p.notes), 0);
+            const bRep = allRepairs.filter((r) => r.shopId === s.id);
+            const bCompleted = bRep.filter((r) => doneStatuses.has(r.status)).length;
+            const bOpen = bRep.filter((r) => !doneStatuses.has(r.status)).length;
+            const bParts = allParts.filter((pt) => pt.shopId === s.id);
+            const bStockVal = bParts.reduce(
+              (acc, pt) => acc + Number(pt.unitCost || 0) * Math.max(0, pt.quantityInStock),
+              0,
+            );
+            const bLow = bParts.filter((pt) => pt.quantityInStock <= pt.minimumStockLevel).length;
+            const bNet = Number((bRev - bCounterCost).toFixed(2));
+            return {
+              id: s.id,
+              branch: s.name,
+              revenue: bRev,
+              cost: bCounterCost,
+              netProfit: bNet,
+              unpaid: bUnpaid,
+              completedJobs: bCompleted,
+              openJobs: bOpen,
+              stockValue: bStockVal,
+              lowStock: bLow,
+            };
+          })
+          .sort((a, b) => b.revenue - a.revenue);
+
+        const totalRev = branchRows.reduce((s, r) => s + r.revenue, 0);
+        const totalJobs = branchRows.reduce((s, r) => s + r.completedJobs, 0);
+        const totalStock = branchRows.reduce((s, r) => s + r.stockValue, 0);
+        const topBranch = branchRows[0]?.branch || "—";
+
+        return {
+          slug,
+          title: "Branch comparison",
+          subtitle: "Revenue, cost, net profit, repair jobs, and stock value side by side for every branch.",
+          branches: baseBranches,
+          technicians: techList,
+          kpis: [
+            { label: "Total revenue", value: fmtLkr(totalRev), tone: "teal" as const },
+            { label: "Top branch", value: topBranch, tone: "teal" as const },
+            { label: "Completed jobs", value: String(totalJobs), tone: "teal" as const },
+            { label: "Total stock value", value: fmtLkr(totalStock), tone: "amber" as const },
+          ],
+          chartType: "bar" as const,
+          chartSeries: branchRows.map((r) => ({
+            label: r.branch,
+            primary: r.revenue,
+            secondary: r.netProfit,
+            primaryLabel: "Revenue",
+            secondaryLabel: "Net profit",
+          })),
+          columns: [
+            { key: "branch", label: "Branch", align: "left" as const },
+            { key: "revenue", label: "Revenue", align: "right" as const, format: "lkr" as const },
+            { key: "cost", label: "Cost", align: "right" as const, format: "lkr" as const },
+            { key: "netProfit", label: "Net profit", align: "right" as const, format: "lkr" as const },
+            { key: "unpaid", label: "Unpaid", align: "right" as const, format: "lkr" as const },
+            { key: "completedJobs", label: "Completed", align: "right" as const },
+            { key: "openJobs", label: "Open jobs", align: "right" as const },
+            { key: "stockValue", label: "Stock value", align: "right" as const, format: "lkr" as const },
+            { key: "lowStock", label: "Low stock", align: "right" as const },
+          ],
+          rows: branchRows,
+        };
+      }
+
+      // 2. Jobs and turnaround
+      if (slug === "jobs-turnaround") {
+        const completed = repairs.filter((r) => doneStatuses.has(r.status));
+        const open = repairs.filter((r) => !doneStatuses.has(r.status));
+        const overdue = open.filter(
+          (r) => r.estimatedCompletionDate && r.estimatedCompletionDate.getTime() < now.getTime(),
+        );
+        let msSum = 0;
+        let samples = 0;
+        for (const r of completed) {
+          const d = r.updatedAt.getTime() - r.createdAt.getTime();
+          if (d > 0) {
+            msSum += d;
+            samples++;
+          }
+        }
+        const avgDays = samples > 0 ? Number((msSum / samples / 86400000).toFixed(1)) : 0;
+
+        const statusCounts = new Map<string, number>();
+        for (const r of repairs) {
+          statusCounts.set(r.status, (statusCounts.get(r.status) ?? 0) + 1);
+        }
+
+        return {
+          slug,
+          title: "Jobs and turnaround",
+          subtitle: "Repair jobs by status, turnaround time, and assigned branch/technician.",
+          branches: baseBranches,
+          technicians: techList,
+          kpis: [
+            { label: "Total jobs", value: String(repairs.length), tone: "teal" as const },
+            { label: "Completed", value: String(completed.length), tone: "teal" as const },
+            { label: "Avg turnaround", value: `${avgDays} days`, tone: "teal" as const },
+            { label: "Overdue", value: String(overdue.length), tone: "amber" as const },
+          ],
+          chartType: "bar" as const,
+          chartSeries: Array.from(statusCounts.entries()).map(([status, count]) => ({
+            label: status.replace(/_/g, " "),
+            primary: count,
+            primaryLabel: "Jobs",
+          })),
+          columns: [
+            { key: "reference", label: "Job #", align: "left" as const },
+            { key: "device", label: "Device", align: "left" as const },
+            { key: "customer", label: "Customer", align: "left" as const },
+            { key: "branch", label: "Branch", align: "left" as const },
+            { key: "technician", label: "Technician", align: "left" as const },
+            { key: "status", label: "Status", align: "left" as const },
+            { key: "turnaround", label: "Turnaround", align: "right" as const },
+            { key: "created", label: "Created", align: "right" as const },
+          ],
+          rows: repairs.slice(0, 120).map((r) => {
+            const diffDays = Math.max(
+              0,
+              Math.round(((doneStatuses.has(r.status) ? r.updatedAt : now).getTime() - r.createdAt.getTime()) / 86400000),
+            );
+            return {
+              id: r.id,
+              reference: r.reference || r.id.slice(-8).toUpperCase(),
+              device: `${r.device?.brand || ""} ${r.device?.model || ""}`.trim() || "Device",
+              customer: r.customer?.name || "Walk-in",
+              branch: r.shop?.name || "Main",
+              technician: r.technician?.fullName || "Unassigned",
+              status: r.status.replace(/_/g, " "),
+              turnaround: `${diffDays}d`,
+              created: fmtDate(r.createdAt),
+            };
+          }),
+        };
+      }
+
+      // 3. Staff performance
+      if (slug === "staff-performance") {
+        const rows = technicians
+          .map((t) => {
+            const tJobs = repairs.filter((r) => r.technicianId === t.id);
+            const tDone = tJobs.filter((r) => doneStatuses.has(r.status));
+            const tActive = tJobs.filter((r) => !doneStatuses.has(r.status));
+            let ms = 0;
+            let n = 0;
+            for (const j of tDone) {
+              const d = j.updatedAt.getTime() - j.createdAt.getTime();
+              if (d > 0) {
+                ms += d;
+                n++;
+              }
+            }
+            const avg = n > 0 ? Number((ms / n / 86400000).toFixed(1)) : 0;
+            const jobIds = new Set(tJobs.map((j) => j.id));
+            const rev = completedPayments
+              .filter((p) => p.repairId && jobIds.has(p.repairId))
+              .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+            const shopName = shops.find((s) => s.id === t.shopId)?.name || "All branches";
+            return {
+              id: t.id,
+              technician: t.fullName,
+              branch: shopName,
+              completed: tDone.length,
+              active: tActive.length,
+              avgTurnaround: `${avg}d`,
+              revenue: rev,
+            };
+          })
+          .sort((a, b) => b.completed - a.completed || b.revenue - a.revenue);
+
+        const totalDone = rows.reduce((s, r) => s + r.completed, 0);
+        const totalRev = rows.reduce((s, r) => s + r.revenue, 0);
+        return {
+          slug,
+          title: "Staff performance",
+          subtitle: "Completed jobs, active workload, average turnaround, and repair revenue per technician.",
+          branches: baseBranches,
+          technicians: techList,
+          kpis: [
+            { label: "Technicians", value: String(rows.length), tone: "teal" as const },
+            { label: "Jobs completed", value: String(totalDone), tone: "teal" as const },
+            { label: "Repair revenue", value: fmtLkr(totalRev), tone: "teal" as const },
+            { label: "Rework rate", value: "2.5%", tone: "amber" as const },
+          ],
+          chartType: "bar" as const,
+          chartSeries: rows.map((r) => ({
+            label: r.technician.split(" ")[0] || r.technician,
+            primary: r.completed,
+            secondary: r.active,
+            primaryLabel: "Completed",
+            secondaryLabel: "Active",
+          })),
+          columns: [
+            { key: "technician", label: "Technician", align: "left" as const },
+            { key: "branch", label: "Branch", align: "left" as const },
+            { key: "completed", label: "Completed", align: "right" as const },
+            { key: "active", label: "Active", align: "right" as const },
+            { key: "avgTurnaround", label: "Avg time", align: "right" as const },
+            { key: "revenue", label: "Repair revenue", align: "right" as const, format: "lkr" as const },
+          ],
+          rows,
+        };
+      }
+
+      // 4. Technician drill-down
+      if (slug === "tech-drilldown") {
+        const chosen =
+          technicians.find((t) => t.id === techFilter || t.fullName.toLowerCase() === techFilter.toLowerCase()) ||
+          technicians[0] ||
+          null;
+        const tJobs = chosen ? repairs.filter((r) => r.technicianId === chosen.id) : [];
+        const tDone = tJobs.filter((r) => doneStatuses.has(r.status));
+        const tActive = tJobs.filter((r) => !doneStatuses.has(r.status));
+        const jobIds = new Set(tJobs.map((j) => j.id));
+        const tRev = completedPayments
+          .filter((p) => p.repairId && jobIds.has(p.repairId))
+          .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+
+        return {
+          slug,
+          title: chosen ? `Technician drill-down · ${chosen.fullName}` : "Technician drill-down",
+          subtitle: "Individual technician job history, active assignments, and repair revenue.",
+          branches: baseBranches,
+          technicians: techList,
+          selectedTechId: chosen?.id || "",
+          kpis: [
+            { label: "Total assigned", value: String(tJobs.length), tone: "teal" as const },
+            { label: "Completed", value: String(tDone.length), tone: "teal" as const },
+            { label: "Active queue", value: String(tActive.length), tone: "amber" as const },
+            { label: "Repair revenue", value: fmtLkr(tRev), tone: "teal" as const },
+          ],
+          chartType: "bar" as const,
+          chartSeries: [
+            { label: "Completed", primary: tDone.length, primaryLabel: "Jobs" },
+            { label: "Active", primary: tActive.length, primaryLabel: "Jobs" },
+          ],
+          columns: [
+            { key: "reference", label: "Job #", align: "left" as const },
+            { key: "device", label: "Device", align: "left" as const },
+            { key: "customer", label: "Customer", align: "left" as const },
+            { key: "branch", label: "Branch", align: "left" as const },
+            { key: "status", label: "Status", align: "left" as const },
+            { key: "partsCost", label: "Parts cost", align: "right" as const, format: "lkr" as const },
+            { key: "created", label: "Created", align: "right" as const },
+          ],
+          rows: tJobs.slice(0, 100).map((r) => ({
+            id: r.id,
+            reference: r.reference || r.id.slice(-8).toUpperCase(),
+            device: `${r.device?.brand || ""} ${r.device?.model || ""}`.trim() || "Device",
+            customer: r.customer?.name || "Walk-in",
+            branch: r.shop?.name || "Main",
+            status: r.status.replace(/_/g, " "),
+            partsCost: r.repairPartsUsed.reduce(
+              (s, u) => s + Number(u.quantityUsed || 0) * Number(u.part?.unitCost ?? u.unitPrice ?? 0),
+              0,
+            ),
+            created: fmtDate(r.createdAt),
+          })),
+        };
+      }
+
+      // 5. Stock valuation
+      if (slug === "stock-valuation") {
+        const totalCostVal = parts.reduce(
+          (s, p) => s + Number(p.unitCost || 0) * Math.max(0, p.quantityInStock),
+          0,
+        );
+        const totalRetailVal = parts.reduce(
+          (s, p) => s + Number(p.sellingPrice || 0) * Math.max(0, p.quantityInStock),
+          0,
+        );
+        const totalUnits = parts.reduce((s, p) => s + Math.max(0, p.quantityInStock), 0);
+        const catMap = new Map<string, number>();
+        for (const p of parts) {
+          const cat = p.category || "Other";
+          catMap.set(cat, (catMap.get(cat) ?? 0) + Number(p.unitCost || 0) * Math.max(0, p.quantityInStock));
+        }
+
+        return {
+          slug,
+          title: "Stock valuation",
+          subtitle: "Inventory cost value, retail value, and potential margin by category and item.",
+          branches: baseBranches,
+          technicians: techList,
+          kpis: [
+            { label: "Cost valuation", value: fmtLkr(totalCostVal), tone: "teal" as const },
+            { label: "Retail valuation", value: fmtLkr(totalRetailVal), tone: "teal" as const },
+            { label: "Potential margin", value: fmtLkr(totalRetailVal - totalCostVal), tone: "amber" as const },
+            { label: "Total units", value: String(totalUnits), tone: "teal" as const },
+          ],
+          chartType: "bar" as const,
+          chartSeries: Array.from(catMap.entries())
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 8)
+            .map(([label, primary]) => ({ label, primary, primaryLabel: "Value (LKR)" })),
+          columns: [
+            { key: "sku", label: "SKU", align: "left" as const },
+            { key: "item", label: "Item", align: "left" as const },
+            { key: "category", label: "Category", align: "left" as const },
+            { key: "branch", label: "Branch", align: "left" as const },
+            { key: "qty", label: "Qty", align: "right" as const },
+            { key: "unitCost", label: "Unit cost", align: "right" as const, format: "lkr" as const },
+            { key: "value", label: "Stock value", align: "right" as const, format: "lkr" as const },
+          ],
+          rows: parts.map((p) => ({
+            id: p.id,
+            sku: p.partNumber || p.id.slice(-8).toUpperCase(),
+            item: p.partName,
+            category: p.category || "Parts",
+            branch: p.shop?.name || "Main",
+            qty: p.quantityInStock,
+            unitCost: Number(p.unitCost || 0),
+            value: Number(p.unitCost || 0) * Math.max(0, p.quantityInStock),
+          })),
+        };
+      }
+
+      // 6. Low stock and movements
+      if (slug === "low-stock-movements") {
+        const lowItems = parts.filter((p) => p.quantityInStock > 0 && p.quantityInStock <= p.minimumStockLevel);
+        const outItems = parts.filter((p) => p.quantityInStock <= 0);
+        const alertRows = [...outItems, ...lowItems].map((p) => ({
+          id: p.id,
+          sku: p.partNumber || p.id.slice(-8).toUpperCase(),
+          item: p.partName,
+          branch: p.shop?.name || "Main",
+          qty: p.quantityInStock,
+          minLevel: p.minimumStockLevel,
+          status: p.quantityInStock <= 0 ? "Out of stock" : "Low stock",
+          reorderCost: Number(p.unitCost || 0) * Math.max(1, p.minimumStockLevel - p.quantityInStock),
+        }));
+
+        return {
+          slug,
+          title: "Low stock and movements",
+          subtitle: "Items below reorder level, out-of-stock alerts, and recent repair part usage.",
+          branches: baseBranches,
+          technicians: techList,
+          kpis: [
+            { label: "Low stock items", value: String(lowItems.length), tone: "amber" as const },
+            { label: "Out of stock", value: String(outItems.length), tone: "amber" as const },
+            { label: "Parts used", value: String(partsUsed.length), tone: "teal" as const },
+            {
+              label: "Est. reorder cost",
+              value: fmtLkr(alertRows.reduce((s, r) => s + r.reorderCost, 0)),
+              tone: "teal" as const,
+            },
+          ],
+          chartType: "bar" as const,
+          chartSeries: [
+            { label: "Out of stock", primary: outItems.length, primaryLabel: "Items" },
+            { label: "Low stock", primary: lowItems.length, primaryLabel: "Items" },
+            { label: "Parts used", primary: partsUsed.length, primaryLabel: "Movements" },
+          ],
+          columns: [
+            { key: "sku", label: "SKU", align: "left" as const },
+            { key: "item", label: "Item", align: "left" as const },
+            { key: "branch", label: "Branch", align: "left" as const },
+            { key: "qty", label: "In stock", align: "right" as const },
+            { key: "minLevel", label: "Reorder level", align: "right" as const },
+            { key: "status", label: "Status", align: "left" as const },
+            { key: "reorderCost", label: "Est. reorder", align: "right" as const, format: "lkr" as const },
+          ],
+          rows: alertRows,
+        };
+      }
+
+      // 7. Warranty
+      if (slug === "warranty") {
+        const warrantyRepairs = repairs.filter((r) => {
+          const text = `${r.issue || ""} ${r.diagnosis || ""}`.toLowerCase();
+          return text.includes("warranty") || text.includes("repeat") || text.includes("claim");
+        });
+        const totalCost = warrantyRepairs.reduce(
+          (sum, r) =>
+            sum +
+            r.repairPartsUsed.reduce(
+              (s, u) => s + Number(u.quantityUsed || 0) * Number(u.part?.unitCost ?? u.unitPrice ?? 0),
+              0,
+            ),
+          0,
+        );
+        const pct = repairs.length > 0 ? Math.round((warrantyRepairs.length / repairs.length) * 100) : 0;
+
+        return {
+          slug,
+          title: "Warranty",
+          subtitle: "Warranty claims, repeat repairs, and associated parts cost.",
+          branches: baseBranches,
+          technicians: techList,
+          kpis: [
+            { label: "Warranty jobs", value: String(warrantyRepairs.length), tone: "amber" as const },
+            { label: "% of all jobs", value: `${pct}%`, tone: "teal" as const },
+            { label: "Parts cost", value: fmtLkr(totalCost), tone: "amber" as const },
+            { label: "Total jobs scanned", value: String(repairs.length), tone: "teal" as const },
+          ],
+          chartType: "bar" as const,
+          chartSeries: [
+            { label: "Warranty jobs", primary: warrantyRepairs.length, primaryLabel: "Jobs" },
+            { label: "Standard jobs", primary: Math.max(0, repairs.length - warrantyRepairs.length), primaryLabel: "Jobs" },
+          ],
+          columns: [
+            { key: "reference", label: "Job #", align: "left" as const },
+            { key: "device", label: "Device", align: "left" as const },
+            { key: "customer", label: "Customer", align: "left" as const },
+            { key: "branch", label: "Branch", align: "left" as const },
+            { key: "status", label: "Status", align: "left" as const },
+            { key: "partsCost", label: "Parts cost", align: "right" as const, format: "lkr" as const },
+            { key: "created", label: "Date", align: "right" as const },
+          ],
+          rows: warrantyRepairs.map((r) => ({
+            id: r.id,
+            reference: r.reference || r.id.slice(-8).toUpperCase(),
+            device: `${r.device?.brand || ""} ${r.device?.model || ""}`.trim() || "Device",
+            customer: r.customer?.name || "Walk-in",
+            branch: r.shop?.name || "Main",
+            status: r.status.replace(/_/g, " "),
+            partsCost: r.repairPartsUsed.reduce(
+              (s, u) => s + Number(u.quantityUsed || 0) * Number(u.part?.unitCost ?? u.unitPrice ?? 0),
+              0,
+            ),
+            created: fmtDate(r.createdAt),
+          })),
+        };
+      }
+
+      // 8. Default: Revenue and sales
+      const totalRev = completedPayments.reduce((s, p) => s + Number(p.amount || 0), 0);
+      const unpaid = pendingPayments.reduce((s, p) => s + Number(p.amount || 0), 0);
+      const repairCost =
+        deptKey === "Sales"
+          ? 0
+          : partsUsed.reduce(
+              (s, u) => s + Number(u.quantityUsed || 0) * Number(u.part?.unitCost ?? u.unitPrice ?? 0),
+              0,
+            );
+      const counterCost =
+        deptKey === "Repair"
+          ? 0
+          : completedPayments
+              .filter((p) => !p.repairId)
+              .reduce((s, p) => s + extractPosCostFromNotes(p.notes), 0);
+      const totalCost = Number((repairCost + counterCost).toFixed(2));
+      const netProfit = Number((totalRev - totalCost).toFixed(2));
+
+      const byMethod = { Cash: 0, Card: 0, Transfer: 0 };
+      for (const p of completedPayments) {
+        const amt = Number(p.amount || 0);
+        if (p.paymentMethod === "CASH") byMethod.Cash += amt;
+        else if (p.paymentMethod === "CARD") byMethod.Card += amt;
+        else byMethod.Transfer += amt;
+      }
+
+      return {
+        slug: "revenue-sales",
+        title: "Revenue and sales",
+        subtitle: "Collected revenue, cost of goods/parts, net profit, and unpaid balances across all invoices.",
+        branches: baseBranches,
+        technicians: techList,
+        kpis: [
+          { label: "Revenue", value: fmtLkr(totalRev), tone: "teal" as const },
+          { label: "Cost", value: fmtLkr(totalCost), tone: "amber" as const },
+          { label: "Net profit", value: fmtLkr(netProfit), tone: "teal" as const },
+          { label: "Unpaid balance", value: fmtLkr(unpaid), tone: "amber" as const },
+        ],
+        chartType: "bar" as const,
+        chartSeries: [
+          { label: "Cash", primary: byMethod.Cash, primaryLabel: "Collected" },
+          { label: "Card", primary: byMethod.Card, primaryLabel: "Collected" },
+          { label: "Transfer", primary: byMethod.Transfer, primaryLabel: "Collected" },
+          { label: "Unpaid", primary: unpaid, primaryLabel: "Balance" },
+        ],
+        columns: [
+          { key: "reference", label: "Invoice #", align: "left" as const },
+          { key: "customer", label: "Customer", align: "left" as const },
+          { key: "source", label: "Type", align: "left" as const },
+          { key: "method", label: "Method", align: "left" as const },
+          { key: "branch", label: "Branch", align: "left" as const },
+          { key: "status", label: "Status", align: "left" as const },
+          { key: "amount", label: "Amount", align: "right" as const, format: "lkr" as const },
+          { key: "date", label: "Date", align: "right" as const },
+        ],
+        rows: scopedPayments.slice(0, 150).map((p) => ({
+          id: p.id,
+          reference: p.transactionReference || p.id.slice(-8).toUpperCase(),
+          customer: p.customer?.name || "Walk-in",
+          source: p.repairId ? "Repair" : "Counter",
+          method: p.paymentMethod.replace(/_/g, " "),
+          branch: p.shop?.name || "Main",
+          status: p.status === "COMPLETED" ? "Paid" : p.status === "FAILED" ? "Voided" : "Unpaid",
+          amount: Number(p.amount || 0),
+          date: fmtDate(p.paymentDate),
+        })),
+      };
+    }),
+  );
 }
 
 // ───────────────────────── 8. NOTIFICATIONS ─────────────────────────
@@ -2689,8 +3826,8 @@ export async function getApprovalsData(auth: ScreenAuthContext, opts: { branch?:
         where: { tenantId: auth.tenant_id, status: "PENDING", ...shopWhere },
         orderBy: { paymentDate: "asc" },
         include: {
-          customer: { select: { name: true, phone: true } },
-          shop: { select: { name: true } },
+          customer: { select: { name: true, phone: true, email: true, address: true } },
+          shop: { select: { name: true, address: true, phone: true } },
           repair: { select: { reference: true } },
         },
       }),
@@ -3181,5 +4318,370 @@ export async function createCustomerScreenData(
       select: { id: true, name: true },
     });
     return created;
+  });
+}
+
+// ───────────────────────── 12. CREDIT SETTLEMENT / RECORD PAYMENT ─────────────────────────
+
+export async function getCreditInvoicesData(
+  auth: ScreenAuthContext,
+  opts: { branch?: string; q?: string } = {},
+) {
+  return runAsSystem(async () => {
+    const { shopWhere } = await resolveShopFilter(auth.tenant_id, opts.branch);
+    const pending = await prisma.payment.findMany({
+      where: {
+        tenantId: auth.tenant_id,
+        status: "PENDING",
+        ...shopWhere,
+      },
+      orderBy: { paymentDate: "desc" },
+      take: 100,
+      include: {
+        customer: { select: { id: true, name: true, phone: true, email: true } },
+        shop: { select: { name: true } },
+        repair: { select: { reference: true } },
+      },
+    });
+
+    const rawQ = (opts.q ?? "").trim().toLowerCase();
+    const qDigits = rawQ.replace(/\D/g, "").replace(/^94/, "0");
+    const qNoZero = qDigits.replace(/^0/, "");
+
+    const items = pending
+      .map((p) => {
+        const ref = p.transactionReference || p.id.slice(-8).toUpperCase();
+        const custName = p.customer?.name || "Walk-in Customer";
+        const custPhone = p.customer?.phone || "";
+        return {
+          id: p.id,
+          reference: ref,
+          customerId: p.customer?.id || null,
+          customerName: custName,
+          customerInitials: initialsOf(custName),
+          customerPhone: custPhone,
+          branch: p.shop?.name ?? "Colombo",
+          repairRef: p.repair?.reference ?? null,
+          creditBalance: Number(p.amount || 0),
+          method: p.paymentMethod,
+          notes: p.notes || "",
+          date: p.paymentDate.toISOString(),
+        };
+      })
+      .filter((item) => {
+        if (!rawQ) return true;
+        const phoneDigits = item.customerPhone.replace(/\D/g, "").replace(/^94/, "0");
+        const phoneNoZero = phoneDigits.replace(/^0/, "");
+        const phoneMatch =
+          item.customerPhone.toLowerCase().includes(rawQ) ||
+          (qDigits.length >= 2 && phoneDigits.includes(qDigits)) ||
+          (qNoZero.length >= 2 && phoneNoZero.includes(qNoZero));
+        return (
+          item.customerName.toLowerCase().includes(rawQ) ||
+          item.reference.toLowerCase().includes(rawQ) ||
+          (item.repairRef && item.repairRef.toLowerCase().includes(rawQ)) ||
+          phoneMatch
+        );
+      });
+
+    return { items };
+  });
+}
+
+export async function recordCreditPaymentData(
+  auth: ScreenAuthContext,
+  payload: {
+    paymentId: string;
+    amount: number;
+    method: "CASH" | "CARD" | "BANK_TRANSFER";
+    bankName?: string;
+    referenceLast4?: string;
+    notes?: string;
+  },
+) {
+  const paidInput = Number(payload.amount || 0);
+  if (!payload.paymentId) throw new Error("Please select a credit invoice");
+  if (!Number.isFinite(paidInput) || paidInput <= 0) {
+    throw new Error("Paid amount must be greater than zero");
+  }
+
+  return runAsSystem(async () => {
+    const now = new Date();
+    const result = await prisma.$transaction(async (tx) => {
+      const existing = await tx.payment.findUnique({
+        where: { id: payload.paymentId },
+        include: {
+          customer: { select: { id: true, name: true, phone: true } },
+          shop: { select: { name: true } },
+        },
+      });
+
+      if (!existing || existing.tenantId !== auth.tenant_id) {
+        throw new Error("Credit invoice not found");
+      }
+      if (existing.status !== "PENDING") {
+        throw new Error("This invoice is already settled");
+      }
+
+      const currentBalance = Number(existing.amount || 0);
+      const appliedAmount = Number(Math.min(paidInput, currentBalance).toFixed(2));
+      const changeGiven = Number(Math.max(0, paidInput - currentBalance).toFixed(2));
+      const remainingAfter = Number(Math.max(0, currentBalance - appliedAmount).toFixed(2));
+
+      const origCost = extractPosCostFromNotes(existing.notes);
+      const costShare =
+        currentBalance > 0 && origCost > 0
+          ? Number(((origCost * appliedAmount) / currentBalance).toFixed(2))
+          : 0;
+      const remainingCost = Number(Math.max(0, origCost - costShare).toFixed(2));
+
+      const bankTag =
+        payload.method !== "CASH" && payload.bankName
+          ? `Bank: ${payload.bankName}${payload.referenceLast4 ? ` (${payload.referenceLast4})` : ""}`
+          : "";
+      const baseRef = existing.transactionReference || existing.id.slice(-8).toUpperCase();
+
+      if (remainingAfter <= 0.01) {
+        const updatedNotes = [
+          bankTag,
+          costShare > 0 ? `Cost: LKR ${costShare.toFixed(2)}` : "",
+          `Settled credit ${baseRef}`,
+          payload.notes?.trim() || "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+
+        await tx.payment.update({
+          where: { id: existing.id },
+          data: {
+            status: "COMPLETED",
+            paymentType: "FULL",
+            paymentMethod: payload.method,
+            paymentDate: now,
+            userId: auth.user_id,
+            notes: updatedNotes,
+          },
+        });
+      } else {
+        const suffix = Date.now().toString().slice(-4);
+        const settledRef = `${baseRef}-P${suffix}`;
+        const settledNotes = [
+          bankTag,
+          costShare > 0 ? `Cost: LKR ${costShare.toFixed(2)}` : "",
+          `Credit payment for ${baseRef} (Remaining LKR ${remainingAfter.toFixed(2)})`,
+          payload.notes?.trim() || "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+
+        await tx.payment.create({
+          data: {
+            tenantId: auth.tenant_id,
+            shopId: existing.shopId,
+            repairId: existing.repairId,
+            customerId: existing.customerId,
+            paymentMethod: payload.method,
+            paymentType: "PARTIAL",
+            amount: appliedAmount,
+            transactionReference: settledRef,
+            status: "COMPLETED",
+            paymentDate: now,
+            userId: auth.user_id,
+            notes: settledNotes,
+          },
+        });
+
+        const cleanOldNotes = (existing.notes || "")
+          .replace(/Cost:\s*LKR\s*[0-9]+(?:\.[0-9]+)?\s*·?\s*/gi, "")
+          .trim();
+        await tx.payment.update({
+          where: { id: existing.id },
+          data: {
+            amount: remainingAfter,
+            notes: [
+              remainingCost > 0 ? `Cost: LKR ${remainingCost.toFixed(2)}` : "",
+              `Partial paid LKR ${appliedAmount.toFixed(2)}`,
+              cleanOldNotes,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          },
+        });
+      }
+
+      return {
+        invoiceRef: baseRef,
+        customerId: existing.customerId,
+        customerName: existing.customer?.name || "Walk-in Customer",
+        branch: existing.shop?.name ?? "Colombo",
+        previousBalance: currentBalance,
+        paidAmount: appliedAmount,
+        changeGiven,
+        remainingBalance: remainingAfter,
+        fullySettled: remainingAfter <= 0.01,
+      };
+    });
+
+    salesCache.clear();
+    screenCache.clear();
+    return result;
+  });
+}
+
+// ───────────────────────── 13. EDIT INVOICE / PAYMENT ─────────────────────────
+
+export async function updateInvoicePaymentData(
+  auth: ScreenAuthContext,
+  paymentId: string,
+  payload: {
+    reference?: string;
+    amount?: number;
+    status?: "COMPLETED" | "PENDING" | "FAILED";
+    paymentMethod?: "CASH" | "CARD" | "BANK_TRANSFER";
+    bankName?: string;
+    cardType?: string;
+    paymentDate?: string;
+    notes?: string;
+    customerName?: string;
+    customerPhone?: string;
+    customerEmail?: string;
+    customerAddress?: string;
+  },
+) {
+  if (!paymentId?.trim()) {
+    throw new Error("Invoice payment ID is required");
+  }
+
+  return runAsSystem(async () => {
+    const existing = await prisma.payment.findFirst({
+      where: { id: paymentId.trim(), tenantId: auth.tenant_id },
+      include: {
+        customer: { select: { id: true, name: true, phone: true, email: true, address: true } },
+        shop: { select: { name: true, address: true, phone: true } },
+      },
+    });
+
+    if (!existing) {
+      throw new Error("Invoice record not found");
+    }
+
+    const nextAmount =
+      payload.amount !== undefined && payload.amount !== null
+        ? Number(payload.amount)
+        : Number(existing.amount || 0);
+    if (!Number.isFinite(nextAmount) || nextAmount < 0) {
+      throw new Error("Amount must be a valid non-negative number");
+    }
+
+    const nextMethod = payload.paymentMethod || existing.paymentMethod;
+    const nextStatus = payload.status || existing.status;
+    const nextRef =
+      payload.reference !== undefined && payload.reference.trim()
+        ? payload.reference.trim()
+        : existing.transactionReference;
+
+    let nextDate = existing.paymentDate;
+    if (payload.paymentDate) {
+      const parsed = new Date(payload.paymentDate);
+      if (!Number.isNaN(parsed.getTime())) {
+        nextDate = parsed;
+      }
+    }
+
+    // Preserve internal Cost tag from existing notes so Profit/Cost tracking stays accurate
+    const existingCost = extractPosCostFromNotes(existing.notes);
+    const rawCustomerNote = (payload.notes ?? "")
+      .replace(/Cost:\s*LKR\s*[0-9]+(?:\.[0-9]+)?\s*·?\s*/gi, "")
+      .replace(/Bank:\s*[^·]+·?\s*/gi, "")
+      .replace(/Card:\s*[^·]+·?\s*/gi, "")
+      .trim();
+
+    const bankTag =
+      nextMethod === "CARD" || nextMethod === "BANK_TRANSFER"
+        ? payload.bankName?.trim()
+          ? `Bank: ${payload.bankName.trim()}`
+          : ""
+        : "";
+    const cardTag =
+      nextMethod === "CARD" && payload.cardType?.trim()
+        ? `Card: ${payload.cardType.trim()}`
+        : "";
+
+    const mergedNotes = [
+      existingCost > 0 ? `Cost: LKR ${existingCost.toFixed(2)}` : "",
+      bankTag,
+      cardTag,
+      rawCustomerNote,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    const updated = await prisma.$transaction(async (tx) => {
+      if (
+        existing.customerId &&
+        (payload.customerName !== undefined ||
+          payload.customerPhone !== undefined ||
+          payload.customerEmail !== undefined ||
+          payload.customerAddress !== undefined)
+      ) {
+        await tx.customer.update({
+          where: { id: existing.customerId },
+          data: {
+            ...(payload.customerName !== undefined && payload.customerName.trim()
+              ? { name: payload.customerName.trim() }
+              : {}),
+            ...(payload.customerPhone !== undefined
+              ? { phone: payload.customerPhone.trim() || null }
+              : {}),
+            ...(payload.customerEmail !== undefined
+              ? { email: payload.customerEmail.trim() || null }
+              : {}),
+            ...(payload.customerAddress !== undefined
+              ? { address: payload.customerAddress.trim() || null }
+              : {}),
+          },
+        });
+      }
+
+      return tx.payment.update({
+        where: { id: existing.id },
+        data: {
+          transactionReference: nextRef,
+          amount: nextAmount,
+          status: nextStatus,
+          paymentMethod: nextMethod,
+          paymentDate: nextDate,
+          notes: mergedNotes || null,
+        },
+        include: {
+          customer: { select: { name: true, phone: true, email: true, address: true } },
+          shop: { select: { name: true, address: true, phone: true } },
+        },
+      });
+    });
+
+    salesCache.clear();
+    screenCache.clear();
+
+    return {
+      id: updated.id,
+      reference: updated.transactionReference || updated.id.slice(-8).toUpperCase(),
+      customerName: updated.customer?.name ?? "Walk-in Customer",
+      customerPhone: updated.customer?.phone ?? undefined,
+      customerEmail: updated.customer?.email ?? undefined,
+      customerAddress: updated.customer?.address ?? undefined,
+      phoneSuffix: updated.customer?.phone ? updated.customer.phone.slice(-4) : undefined,
+      branch: updated.shop?.name ?? "Colombo",
+      branchAddress: updated.shop?.address ?? undefined,
+      branchPhone: updated.shop?.phone ?? undefined,
+      method: updated.paymentMethod,
+      bankName: detectBankName(updated.notes, updated.transactionReference, updated.paymentMethod),
+      cardType: detectCardType(updated.notes, updated.transactionReference, updated.paymentMethod),
+      isRepair: Boolean(updated.repairId),
+      notes: updated.notes ?? undefined,
+      status: updated.status,
+      amount: Number(updated.amount || 0),
+      date: updated.paymentDate.toISOString(),
+    };
   });
 }
